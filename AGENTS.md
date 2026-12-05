@@ -8,7 +8,7 @@ Guidance for AI coding agents working on **hibernated**, an ORM for D modelled o
 - **Repo:** `git@github.com:buggins/hibernated.git`, default branch **`master`**. The author is Vadim Lopatin (GitHub `buggins`).
 - **License:** BSL-1.0 (Boost).
 - **Registry:** https://code.dlang.org/packages/hibernated. The registry picks up a `vX.Y.Z` tag automatically; check that a new release appears.
-- **Status:** 0.8.1 released on 2026-11-28 (`Query.setTimeout`, #141); 0.8.0 added `Session.cancelQuery()` (#139) on ddbc 0.16.
+- **Status:** 0.9.0 prepared on 2026-12-05: ddbc `~>0.17.0` (#149). 0.8.2 released on 2026-11-29 (`Error`s pass through, #147); 0.8.1 on 2026-11-28 (`Query.setTimeout`, #141); 0.8.0 added `Session.cancelQuery()` (#139) on ddbc 0.16.
 - **Releases:** there are no version constants and no CHANGELOG. A release is a `vX.Y.Z` tag on a merge commit of `master` plus a GitHub release with the notes. A release PR ("Closes #N") is needed only when something changes in the repository, such as the ddbc constraint in `dub.json`. Tag and publish only when the user asks.
 - **`PLAN.md` (local and optional):** if present, it is a local, untracked file. Never `git add` it.
 
