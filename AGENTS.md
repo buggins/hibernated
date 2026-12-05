@@ -14,7 +14,7 @@ Guidance for AI coding agents working on **hibernated**, an ORM for D modelled o
 
 ## Configurations and dialects
 
-- dub configurations `full` (MySQL, SQLite, PGSQL), `MySQL`, `SQLite`, `PGSQL` and `ClickHouse` select the ddbc configuration of the same name (`subConfigurations`) and define `USE_<NAME>`. hibernated depends on ddbc `~>0.16.0`.
+- dub configurations `full` (MySQL, SQLite, PGSQL), `MySQL`, `SQLite`, `PGSQL` and `ClickHouse` select the ddbc configuration of the same name (`subConfigurations`) and define `USE_<NAME>`. hibernated depends on ddbc `~>0.17.0`.
 - Dialects (`source/hibernated/dialects/`): MySQL, PostgreSQL, SQLite, ClickHouse. A dialect quotes identifiers, maps types and adapts generated SQL through the hooks in `dialect.d`: `getCreateTableSuffix`, `getUpdatePrefix`/`getUpdateSuffix`, `getQuerySuffix`, `supportsTransactions`, `supportsGeneratedKeys` (and `generateKey`), `appendInsertToFetchGeneratedKey`. Add a hook with a neutral default rather than a dialect check in generic code.
 - ClickHouse differs most (see the module comment of `clickhousedialect.d`): `ENGINE = MergeTree` ordered by the key, updates as synchronous `ALTER TABLE ... UPDATE` mutations, no transactions (beginning one throws), no foreign keys or unique constraints, client-generated keys, `Date32`/`DateTime64(0)` dates, `join_use_nulls = 1` for HQL queries.
 - Dialects for SQL Server and Oracle (ddbc's MSSQL and ORACLE drivers) don't exist yet.

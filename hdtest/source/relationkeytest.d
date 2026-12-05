@@ -62,7 +62,7 @@ class RelationKeyTest : HibernateTest {
 
     @Test("relationkeys.string-and-date-keys")
     void stringAndDateKeysTest() {
-        Date d1 = Date(2019, 9, 15); // not immutable: ddbc binds an immutable(Date) Variant as toString text
+        immutable Date d1 = Date(2019, 9, 15); // an immutable key: ddbc binds it as a Date since 0.17 (buggins/ddbc#238)
         Date d2 = Date(1901, 2, 3);
         {
             Session sess = sessionFactory.openSession();
