@@ -335,6 +335,9 @@ class EntityInfo {
             p._entity = this;
             map[p.propertyName] = p;
             if (p.key) {
+                // one key: with two, load, update and remove would use the last one (#111)
+                enforceHelper!MappingException(_keyProperty is null, "Entity " ~ name ~ " has more than one key: "
+                        ~ _keyProperty.propertyName ~ " and " ~ p.propertyName);
                 _keyIndex = cast(int)i;
                 _keyProperty = p;
             }
@@ -3031,10 +3034,12 @@ string getEmbeddedPropertyDef(T, immutable string m)() {
     immutable string propertyName = getPropertyName!(T,m);
     static assert (propertyName != null, "Cannot determine property name for member " ~ m ~ " of type " ~ T.stringof);
     static assert (!hasOneOfMemberAnnotations!(T, m, Column, Id, Generated, Generator, ManyToOne, ManyToMany, OneToOne), entityClassName ~ "." ~ propertyName ~ ": Embedded property cannot have Column, Id, Generated, OneToOne, ManyToOne, ManyToMany annotation");
-    // Naming the property "id" implies that it is `@EmbeddedId`.
+    // Naming the property "id" implies that it is `@EmbeddedId`, unless the class has an `@Id` or `@EmbeddedId`
+    // property or is itself `@Embeddable` (an embeddable has no key): the rule of simple properties (#111).
     immutable bool isIdPropertyName = propertyName == "id";
     immutable bool hasKeyAnnotation = hasMemberAnnotation!(T, m, EmbeddedId);
-    immutable bool isId = hasKeyAnnotation || isIdPropertyName;
+    immutable bool isId = hasKeyAnnotation
+        || (isIdPropertyName && !hasAnyKeyPropertyAnnotation!T && !hasAnnotation!(T, Embeddable));
     // While embedded properties have no column themselves, they can have a prefix for embedded properties.
     immutable string columnName = getEmbeddedPropertyColumnPrefix!(T, m);  // getColumnName!(T, m);
     immutable length = getColumnLength!(T, m);
