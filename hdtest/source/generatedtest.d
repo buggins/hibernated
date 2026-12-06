@@ -1,6 +1,7 @@
 module generatedtest;
 
 import std.datetime;
+import std.uuid;
 
 import hibernated.core;
 
@@ -35,10 +36,46 @@ class Generated2 {
     string name;
 }
 
+// A @Generator on a property that isn't the key: save runs it when the property isn't set (#114).
+@Entity
+class Generated3 {
+    @Id
+    long myId;
+
+    @Generator(UUID_GENERATOR)
+    string token;
+
+    string name;
+}
+
 class GeneratedTest : HibernateTest {
     override
     EntityMetaData buildSchema() {
-        return new SchemaInfoImpl!(Generated1, Generated2);
+        return new SchemaInfoImpl!(Generated1, Generated2, Generated3);
+    }
+
+    @Test("generated.non-key-generator")
+    void nonKeyGeneratorTest() {
+        Session sess = sessionFactory.openSession();
+        scope (exit) sess.close();
+
+        Generated3 g = new Generated3();
+        g.myId = 1;
+        g.name = "Bob";
+        sess.save(g);
+        assert(g.token.length == 36, g.token); // a UUID
+
+        Generated3 given = new Generated3();
+        given.myId = 2;
+        given.token = "given";
+        given.name = "Barb";
+        sess.save(given);
+        assert(given.token == "given"); // a set value is kept
+
+        sess.close();
+        sess = sessionFactory.openSession();
+        assert(sess.get!Generated3(1).token == g.token);
+        assert(sess.get!Generated3(2).token == "given");
     }
 
     @Test("generated.primary-generated")
