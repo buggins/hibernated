@@ -87,6 +87,11 @@ jobs:
         if: startsWith(matrix.os, 'ubuntu')
         run: dub test --config=SQLite
 
+      # The ClickHouse configuration compiles its dialect's tests too, and checks the module constructor order (#112)
+      - name: unit tests (ClickHouse configuration)
+        if: startsWith(matrix.os, 'ubuntu')
+        run: dub test --config=ClickHouse
+
   build-examples:
     name: Test ${{ matrix.compiler }} on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
