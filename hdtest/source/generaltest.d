@@ -274,6 +274,31 @@ class GeneralTest : HibernateTest {
     assert(users[0].group is null);
   }
 
+  @Test("numbers in HQL")
+  void hqlNumbersTest() {
+    Session sess = sessionFactory.openSession();
+    scope(exit) sess.close();
+
+    User u = new User();
+    u.name = "Numbers";
+    u.some_field_with_underscore = 25;
+    sess.save(u);
+    scope(exit) sess.remove(u);
+
+    // a fraction and an exponent are one number each (#130: 12.5 was split in two, 1e5 rejected)
+    long count(string where) {
+      return sess.createQuery("FROM User WHERE name = 'Numbers' AND " ~ where).list!User().length;
+    }
+    assert(count("some_field_with_underscore > 24.5") == 1);
+    assert(count("some_field_with_underscore < 25.5") == 1);
+    assert(count("some_field_with_underscore > 25.5") == 0);
+    assert(count("some_field_with_underscore = 2.5e1") == 1);
+    assert(count("some_field_with_underscore < 1e2") == 1);
+    assert(count("some_field_with_underscore > 2.4E+1") == 1);
+    assert(count("some_field_with_underscore > 250E-1") == 0);
+    assert(count("some_field_with_underscore > .5") == 1);
+  }
+
   @Test("quote escape test")
   void quoteEscapeTest() {
       Session sess = sessionFactory.openSession();

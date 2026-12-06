@@ -1548,61 +1548,27 @@ Token[] tokenize(string s) {
 			i = j;
 			res ~= new Token(startpos, TokenType.String, text);
 		} else if (isDigit(ch) || (ch == '.' && isDigit(ch2))) {
-			// numeric constant
-			if (ch == '.') {
-				// .25
-				text ~= '.';
-				i++;
-				for(int j = i; j<len; j++) {
-					if (isDigit(s[j])) {
-						text ~= s[j];
-						i = j;
-					} else {
-						break;
-					}
-				}
-			} else {
-				// 123
-				for(int j=i; j<len; j++) {
-					if (isDigit(s[j])) {
-						text ~= s[j];
-						i = j;
-					} else {
-						break;
-					}
-				}
-				// .25
-				if (i < len - 1 && s[i + 1] == '.') {
-					text ~= '.';
-					i++;
-					for(int j = i; j<len; j++) {
-						if (isDigit(s[j])) {
-							text ~= s[j];
-							i = j;
-						} else {
-							break;
-						}
-					}
-				}
+			// numeric constant: digits, an optional fraction (12.5, .25, 12.), an optional exponent (1e5, 2E-3);
+			// a letter right after it is an error (#130)
+			int j = i;
+			while (j < len && isDigit(s[j]))
+				j++;
+			if (j < len && s[j] == '.') {
+				j++;
+				while (j < len && isDigit(s[j]))
+					j++;
 			}
-			if (i < len - 1 && std.ascii.toLower(s[i + 1]) == 'e') {
-				text ~= s[i+1];
-				i++;
-				if (i < len - 1 && (s[i + 1] == '-' || s[i + 1] == '+')) {
-					text ~= s[i+1];
-					i++;
-				}
-				enforceHelper!QuerySyntaxException(i < len - 1 && isDigit(s[i]), "Invalid number near " ~ cast(string)s[startpos .. $]);
-				for(int j = i; j<len; j++) {
-					if (isDigit(s[j])) {
-						text ~= s[j];
-						i = j;
-					} else {
-						break;
-					}
-				}
+			if (j < len && (s[j] == 'e' || s[j] == 'E')) {
+				j++;
+				if (j < len && (s[j] == '-' || s[j] == '+'))
+					j++;
+				enforceHelper!QuerySyntaxException(j < len && isDigit(s[j]), "Invalid number near " ~ cast(string)s[startpos .. $]);
+				while (j < len && isDigit(s[j]))
+					j++;
 			}
-			enforceHelper!QuerySyntaxException(i >= len - 1 || !isAlpha(s[i]), "Invalid number near " ~ cast(string)s[startpos .. $]);
+			enforceHelper!QuerySyntaxException(j >= len || !(isAlpha(s[j]) || s[j] == '_'), "Invalid number near " ~ cast(string)s[startpos .. $]);
+			text = s[i .. j];
+			i = j - 1; // the last character of the number
 			res ~= new Token(startpos, TokenType.Number, text);
 		} else if (ch == '.') {
 			res ~= new Token(startpos, TokenType.Dot, ".");
@@ -1655,6 +1621,25 @@ unittest {
 	assertThrown!QuerySyntaxException(tokenize("name='abc"));
 	assertThrown!QuerySyntaxException(tokenize("name='"));
 	assertThrown!QuerySyntaxException(tokenize("name='a''"));
+}
+
+unittest {
+	// numbers: fractions and exponents are one token; a letter right after a number is an error (#130)
+	import std.exception : assertThrown;
+	string number(string hql) {
+		Token[] tokens = tokenize("FROM User WHERE x = " ~ hql ~ " AND id = 1");
+		assert(tokens.length == 10, hql);
+		assert(tokens[5].type == TokenType.Number, hql);
+		assert(tokens[6].text == "AND", hql); // the tokens after the number are found
+		return tokens[5].text;
+	}
+	foreach (n; ["12", "12.5", ".25", "12.", "1e5", "1.5e10", "2E-3", "2e+3", ".25e1", "0"])
+		assert(number(n) == n, n);
+	assert(tokenize("x=12.5")[$ - 1].text == "12.5"); // at the end of the query
+	assert(tokenize("x=1e5")[$ - 1].text == "1e5");
+	assert(tokenize("x IN (1,2.5)")[3].text == "1");
+	foreach (bad; ["12abc", "1e", "1e+", "2E-x", "12.5x", "1e5a", "12_a"])
+		assertThrown!QuerySyntaxException(tokenize("FROM User WHERE x = " ~ bad), bad);
 }
 
 class ParameterValues {
