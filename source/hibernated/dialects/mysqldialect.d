@@ -242,6 +242,10 @@ unittest {
 	assert(dialect.quoteSqlString("a\\b\0c\"d\te\r\x07") == `'a\\b\0c"d\te\r` ~ "\x07'"); // #113
 	assert(dialect.quoteIfNeeded("blabla") == "blabla");
 	assert(dialect.quoteIfNeeded("true") == "`true`");
+	// _ and % are LIKE wildcards: escaped, so only the table itself matches (#134)
+	assert(dialect.getCheckTableExistsSQL("role_users") == `SHOW TABLES LIKE 'role\\_users'`);
+	assert(dialect.getCheckTableExistsSQL("a%b\\c") == `SHOW TABLES LIKE 'a\\%b\\\\c'`);
+	assert(dialect.getCheckTableExistsSQL("users") == `SHOW TABLES LIKE 'users'`);
 }
 
 private string getImplicitDefaultByType(SqlType sqlType) {

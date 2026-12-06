@@ -18,6 +18,7 @@ import generatedtest : GeneratedTest;
 import temporaltest : TemporalTest;
 import relationkeytest : RelationKeyTest;
 import cancelquerytest : CancelQueryTest;
+import tableexiststest : TableExistsTest;
 
 void enableTraceLogging() {
     static if (__traits(compiles, (){ import std.logger; })) {
@@ -83,6 +84,11 @@ int main(string[] args) {
   CancelQueryTest test8 = new CancelQueryTest();
   test8.setConnectionParams(par);
   runTests(test8);
+
+  // The table-exists check doesn't treat _ in table names as a wildcard (#134)
+  TableExistsTest test9 = new TableExistsTest();
+  test9.setConnectionParams(par);
+  runTests(test9);
 
   // TODO: Some tests that run after this have errors, find out why.
   TransactionTest test5 = new TransactionTest();
