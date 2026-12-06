@@ -1112,6 +1112,46 @@ version (unittest) {
         @Embedded EMName userName;
         @Embedded("alias") EMName aliasName;
     }
+
+    // @Embedded or @EmbeddedId on a type without @Embeddable: rejected at compile time (#160). @Transient keeps them
+    // out of the schema of this whole module
+    @Transient
+    class NotEmbeddableTest {
+        int id;
+        string city;
+    }
+
+    @Transient
+    class WrongEmbeddedTest {
+        int id;
+        @Embedded NotEmbeddableTest bare;
+        @Embedded("p") NotEmbeddableTest prefixed;
+        @EmbeddedId NotEmbeddableTest key;
+        @Embedded string text;
+        NotEmbeddableTest reference; // no annotation: @ManyToOne, as before
+    }
+
+    struct NotAnEntityStruct {
+        int a;
+    }
+
+    @Transient
+    class EmbeddedStructTest {
+        int id;
+        @Embedded NotAnEntityStruct s;
+    }
+
+    @Transient
+    class PlainStructTest {
+        int id;
+        NotAnEntityStruct s; // not mapped, as before
+    }
+
+    @Transient
+    class EmbeddedArrayTest {
+        int id;
+        @Embedded EMName[] names;
+    }
     
     // for testing of Embeddable
     //@Entity
@@ -1174,6 +1214,18 @@ unittest {
     static assert(getEmbeddedPropertyColumnPrefix!(BareEmbeddedTest, "userName") == "");
     static assert(getEmbeddedPropertyColumnPrefix!(BareEmbeddedTest, "aliasName") == "alias");
     static assert(isEmbeddedObjectMember!(BareEmbeddedTest, "userName"));
+
+    // @Embedded and @EmbeddedId need an @Embeddable type (#160). Each negative case compiled before the fix; a
+    // static assert's message can't be checked here, the positive cases guard against unrelated breakage
+    static assert(__traits(compiles, getPropertyDef!(BareEmbeddedTest, "userName")()));
+    static assert(!__traits(compiles, getPropertyDef!(WrongEmbeddedTest, "bare")()));
+    static assert(!__traits(compiles, getPropertyDef!(WrongEmbeddedTest, "prefixed")()));
+    static assert(!__traits(compiles, getPropertyDef!(WrongEmbeddedTest, "key")()));
+    static assert(!__traits(compiles, getPropertyDef!(WrongEmbeddedTest, "text")()));
+    static assert(__traits(compiles, getPropertyDef!(WrongEmbeddedTest, "reference")()));
+    static assert(!__traits(compiles, getEntityDef!EmbeddedStructTest()));
+    static assert(__traits(compiles, getEntityDef!PlainStructTest()));
+    static assert(!__traits(compiles, getPropertyDef!(EmbeddedArrayTest, "names")()));
     
     static assert(hasMemberAnnotation!(Person, "moreInfo", OneToOne));
     static assert(getPropertyReferencedEntityName!(Person, "moreInfo") == "MoreInfo");
