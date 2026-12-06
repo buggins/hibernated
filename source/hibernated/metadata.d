@@ -3009,14 +3009,19 @@ string getManyToManyPropertyDef(T, immutable string m)() {
 
 /**
  * For a given class type `T` and property name `m`, determine the column prefix to add for an
- * embedded property. This is is either the value from `Embedded.columnPrefix` or "".
+ * embedded property. This is either the value from `Embedded.columnPrefix` or "". A bare
+ * `@Embedded` (without parentheses, as in JPA) has no prefix.
  */
 string getEmbeddedPropertyColumnPrefix(T : Object, string m)() {
   alias embeddedUDAs = getUDAs!(__traits(getMember, T, m), Embedded);
   static if (embeddedUDAs.length == 0) {
     return "";
   } else static if (embeddedUDAs.length == 1) {
-    return embeddedUDAs[0].columnPrefix;
+    static if (is(embeddedUDAs[0] == Embedded)) {
+      return ""; // the type itself, not an instance
+    } else {
+      return embeddedUDAs[0].columnPrefix;
+    }
   } else {
     assert(false, "Only one `@Embedded` annotation is permitted per property.");
   }

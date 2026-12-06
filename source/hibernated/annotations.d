@@ -57,7 +57,8 @@ struct Embeddable {
  *
  * If there is only one `@Embeddable` member in a class, then this annotation is implied and
  * optional. However, `@Embedded` can include a prefix, which is needed to distinguish multiple
- * embedded properties that have the same type.
+ * embedded properties that have the same type. Written without parentheses, as in JPA (`@Embedded`),
+ * it has no prefix.
  *
  * Example:
  * ```

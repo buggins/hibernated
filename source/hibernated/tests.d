@@ -1031,6 +1031,13 @@ version (unittest) {
         // deduced as @Embedded automatically
         EMName userName;
     }
+
+    // @Embedded without parentheses, as in JPA (#158)
+    class BareEmbeddedTest {
+        int id;
+        @Embedded EMName userName;
+        @Embedded("alias") EMName aliasName;
+    }
     
     // for testing of Embeddable
     //@Entity
@@ -1088,6 +1095,11 @@ unittest {
     
     // Checking generated metadata
     EntityMetaData schema = new SchemaInfoImpl!(EMName, EMUser);
+
+    // a bare @Embedded has no column prefix (#158)
+    static assert(getEmbeddedPropertyColumnPrefix!(BareEmbeddedTest, "userName") == "");
+    static assert(getEmbeddedPropertyColumnPrefix!(BareEmbeddedTest, "aliasName") == "alias");
+    static assert(isEmbeddedObjectMember!(BareEmbeddedTest, "userName"));
     
     static assert(hasMemberAnnotation!(Person, "moreInfo", OneToOne));
     static assert(getPropertyReferencedEntityName!(Person, "moreInfo") == "MoreInfo");
@@ -1324,4 +1336,43 @@ unittest {
         scope(exit) sess.close();
         assert(sess.get!TxStateTest(4) is null, "closing the session committed its transaction");
     }
+}
+
+unittest {
+    // a bare @Embedded maps like a deduced one: columns without a prefix (#158)
+    EntityMetaData schema = new SchemaInfoImpl!(EMName, BareEmbeddedTest);
+    assert(schema["BareEmbeddedTest"]["userName"].embedded);
+    assert(schema["BareEmbeddedTest"]["userName"].columnName == "");
+    assert(schema["BareEmbeddedTest"]["aliasName"].columnName == "alias");
+    DataSource ds = getUnitTestDataSource();
+    if (ds is null)
+        return; // DB tests disabled
+    SessionFactory factory = new SessionFactoryImpl(schema, getUnitTestDialect(), ds);
+    scope(exit) factory.close();
+    {
+        Connection conn = ds.getConnection();
+        scope(exit) conn.close();
+        factory.getDBMetaData().updateDBSchema(conn, true, true);
+        Statement stmt = conn.createStatement();
+        scope(exit) stmt.close();
+        stmt.executeUpdate("INSERT INTO bare_embedded_test (id, first_name, last_name, alias_first_name, alias_last_name) "
+                ~ "VALUES (2, 'Ann', 'Lee', 'Al', 'Bee')");
+    }
+    Session sess = factory.openSession();
+    scope(exit) sess.close();
+    auto u = new BareEmbeddedTest();
+    u.id = 1;
+    u.userName = new EMName();
+    u.userName.firstName = "John";
+    u.userName.lastName = "Smith";
+    u.aliasName = new EMName();
+    u.aliasName.firstName = "Jack";
+    u.aliasName.lastName = "Black";
+    sess.save(u);
+    sess.clear();
+    auto loaded = sess.get!BareEmbeddedTest(1);
+    assert(loaded.userName.firstName == "John" && loaded.userName.lastName == "Smith");
+    assert(loaded.aliasName.firstName == "Jack" && loaded.aliasName.lastName == "Black");
+    loaded = sess.get!BareEmbeddedTest(2);
+    assert(loaded.userName.firstName == "Ann" && loaded.aliasName.lastName == "Bee");
 }
