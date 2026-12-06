@@ -167,9 +167,9 @@ class ClickHouseDialect : Dialect {
                 // never held during I/O, and the code under it doesn't yield, so this also works for vibe.d
                 // tasks on one thread.
                 ulong startedAt;
-                keyLock.lock();
+                keyMutex.lock();
                 startedAt = keyReads;
-                keyLock.unlock();
+                keyMutex.unlock();
                 long stored = 0;
                 string table = entity.tableName;
                 {
@@ -184,9 +184,9 @@ class ClickHouseDialect : Dialect {
                     }
                 }
                 long next;
-                keyLock.lock();
+                keyMutex.lock();
                 {
-                    scope(exit) keyLock.unlock();
+                    scope(exit) keyMutex.unlock();
                     KeyState state = lastKeys.get(table, KeyState.init);
                     immutable ulong completedAt = ++keyReads;
                     // A smaller max() than an earlier read's means the table lost rows (emptied or recreated):
@@ -226,12 +226,17 @@ class ClickHouseDialect : Dialect {
         ulong seenAt; // keyReads when that read ended
         long last; // the last key handed out
     }
+    // touched only under keyMutex
     private __gshared KeyState[string] lastKeys;
     private __gshared ulong keyReads; // max(key) reads ended so far
-    private __gshared Mutex keyLock;
+    private __gshared Mutex keyLock; // set once by initOnce, then only read
 
-    shared static this() {
-        keyLock = new Mutex;
+    /// The lock for `lastKeys` and `keyReads`, created on first use: a module constructor here forms a cycle with
+    /// `hibernated.metadata` in unittest builds (#112).
+    private static Mutex keyMutex() {
+        import std.concurrency : initOnce;
+
+        return initOnce!keyLock(new Mutex);
     }
 
     this() {
@@ -316,16 +321,20 @@ private long uniqueId64() {
 
     immutable long epoch = SysTime(DateTime(2020, 1, 1), UTC()).stdTime;
     immutable long ms = (Clock.currStdTime - epoch) / 10_000;
-    immutable long seq = atomicOp!"+="(idCounter, 1) & 0x3F_FFFF;
+    immutable long seq = (idStart() + atomicOp!"+="(idCounter, 1)) & 0x3F_FFFF;
     return (ms << 22) | seq;
 }
 
 private shared long idCounter;
+private __gshared long idCounterStart; // set once by initOnce, then only read
 
-shared static this() {
+/// The counter's random start, chosen on first use: a module constructor here forms a cycle with
+/// `hibernated.metadata` in unittest builds (#112).
+private long idStart() {
+    import std.concurrency : initOnce;
     import std.random : uniform;
 
-    idCounter = uniform(0L, 1L << 22);
+    return initOnce!idCounterStart(uniform(0L, 1L << 22));
 }
 
 unittest {

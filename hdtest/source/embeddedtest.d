@@ -23,6 +23,18 @@ class Customer {
     Address billingAddress;
 }
 
+// @Embedded without parentheses, as in JPA (#158)
+class Warehouse {
+    @Id
+    long code;
+
+    @Embedded
+    Address location;
+
+    @Embedded("backup")
+    Address backupLocation;
+}
+
 // An embedded property named id next to an @Id: the @Id property is the key (#111). It used to be the embedded one,
 // silently, so load, update and remove used the wrong columns.
 class Depot {
@@ -37,7 +49,7 @@ class Depot {
 class EmbeddedTest : HibernateTest {
     override
     EntityMetaData buildSchema() {
-        return new SchemaInfoImpl!(Customer, Address, Depot);
+        return new SchemaInfoImpl!(Customer, Address, Warehouse, Depot);
     }
 
     @Test("embedded.named-id-is-no-key")
@@ -191,5 +203,39 @@ class EmbeddedTest : HibernateTest {
                 .setParameter("City", "Lametown");
         c1 = r1.uniqueResult!Customer();
         assert(c1 is null);
+    }
+
+    @Test("embedded.bare-annotation")
+    void bareAnnotationTest() {
+        Session sess = sessionFactory.openSession();
+        scope(exit) sess.close();
+
+        Warehouse w = new Warehouse();
+        w.code = 7;
+        w.location = new Address();
+        w.location.street = "2 Quay Street";
+        w.location.city = "Faro";
+        w.backupLocation = new Address();
+        w.backupLocation.street = "9 Hill Road";
+        w.backupLocation.city = "Braga";
+        long wId = sess.save(w).get!long;
+        assert(wId == 7);
+
+        sess.clear();
+        Warehouse loaded = sess.createQuery("FROM Warehouse WHERE location.city = :City")
+                .setParameter("City", "Faro").uniqueResult!Warehouse();
+        assert(loaded !is null && loaded.code == 7);
+        assert(loaded.location.street == "2 Quay Street");
+        assert(loaded.backupLocation.city == "Braga");
+
+        loaded.location.city = "Lagos";
+        sess.update(loaded);
+        sess.clear();
+        loaded = sess.get!Warehouse(7L);
+        assert(loaded.location.city == "Lagos" && loaded.backupLocation.city == "Braga");
+
+        sess.remove(loaded);
+        sess.clear();
+        assert(sess.get!Warehouse(7L) is null);
     }
 }

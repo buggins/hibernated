@@ -240,6 +240,29 @@ version(unittest) {
         string name;
     }
 
+    // a generated property in an embedded object (#114)
+    @Embeddable
+    static class GeneratedCode {
+        @Generator(UUID_GENERATOR)
+        string code;
+        string label;
+    }
+
+    // a generator of a property other than the key that returns no value: the property stays unset (#114)
+    @Entity
+    static class EmptyTokenGeneratorTest {
+        @Id long id;
+        @Null @Generator("Variant()")
+        string token;
+        string name;
+    }
+
+    @Entity
+    static class GeneratedEmbeddedTest {
+        @Id long id;
+        GeneratedCode info; // deduced as @Embedded
+    }
+
     // an embedded property named id is no key when the class has an @Id (#111)
     @Entity
     static class EmbeddedNamedIdTest {
@@ -552,6 +575,80 @@ unittest {
         assert(ex.msg == "The key generator returned no key for EmptyGeneratorTest", ex.msg);
     }
     assert(e.id is null);
+}
+
+unittest {
+    // save runs the @Generator of properties other than the key when they aren't set (#114), also in embedded
+    // objects
+    import std.exception : collectException;
+    EntityMetaData schema = new SchemaInfoImpl!(GeneratedTokenTest, GeneratedCode, GeneratedEmbeddedTest,
+            EmptyTokenGeneratorTest);
+    DataSource ds = getUnitTestDataSource();
+    if (ds is null)
+        return; // DB tests disabled
+    SessionFactory factory = new SessionFactoryImpl(schema, getUnitTestDialect(), ds);
+    scope(exit) factory.close();
+    {
+        Connection conn = ds.getConnection();
+        scope(exit) conn.close();
+        factory.getDBMetaData().updateDBSchema(conn, true, true);
+    }
+    Session sess = factory.openSession();
+    scope(exit) sess.close();
+
+    auto t1 = new GeneratedTokenTest();
+    t1.id = 1;
+    t1.name = "generated";
+    sess.save(t1);
+    assert(t1.token.length == 36, t1.token); // a UUID
+    auto t2 = new GeneratedTokenTest();
+    t2.id = 2;
+    t2.token = "given";
+    t2.name = "given";
+    sess.save(t2);
+    assert(t2.token == "given"); // a set value is kept
+    // persist runs them too
+    auto t3 = new GeneratedTokenTest();
+    t3.id = 3;
+    t3.name = "persisted";
+    sess.persist(t3);
+    assert(t3.token.length == 36, t3.token);
+    // a save that fails on the key (not set, no generator) generates nothing
+    auto t4 = new GeneratedTokenTest();
+    t4.name = "no key";
+    assert(collectException!PropertyValueException(sess.save(t4)) !is null);
+    assert(t4.token is null);
+    sess.clear();
+    assert(sess.get!GeneratedTokenTest(1).token == t1.token); // stored
+    assert(sess.get!GeneratedTokenTest(2).token == "given");
+    assert(sess.get!GeneratedTokenTest(3).token == t3.token);
+
+    // a generator that returns no value leaves the property unset: NULL
+    auto n = new EmptyTokenGeneratorTest();
+    n.id = 1;
+    n.name = "no token";
+    sess.save(n);
+    assert(n.token is null);
+    sess.clear();
+    auto loaded = sess.get!EmptyTokenGeneratorTest(1);
+    assert(loaded !is null && loaded.token is null);
+
+    auto e1 = new GeneratedEmbeddedTest();
+    e1.id = 1;
+    e1.info = new GeneratedCode();
+    e1.info.label = "x";
+    sess.save(e1);
+    assert(e1.info.code.length == 36, e1.info.code);
+    auto e2 = new GeneratedEmbeddedTest();
+    e2.id = 2;
+    e2.info = new GeneratedCode();
+    e2.info.code = "given";
+    e2.info.label = "y";
+    sess.save(e2);
+    assert(e2.info.code == "given");
+    sess.clear();
+    assert(sess.get!GeneratedEmbeddedTest(1).info.code == e1.info.code);
+    assert(sess.get!GeneratedEmbeddedTest(2).info.code == "given");
 }
 
 unittest {
@@ -1008,6 +1105,13 @@ version (unittest) {
         // deduced as @Embedded automatically
         EMName userName;
     }
+
+    // @Embedded without parentheses, as in JPA (#158)
+    class BareEmbeddedTest {
+        int id;
+        @Embedded EMName userName;
+        @Embedded("alias") EMName aliasName;
+    }
     
     // for testing of Embeddable
     //@Entity
@@ -1065,6 +1169,11 @@ unittest {
     
     // Checking generated metadata
     EntityMetaData schema = new SchemaInfoImpl!(EMName, EMUser);
+
+    // a bare @Embedded has no column prefix (#158)
+    static assert(getEmbeddedPropertyColumnPrefix!(BareEmbeddedTest, "userName") == "");
+    static assert(getEmbeddedPropertyColumnPrefix!(BareEmbeddedTest, "aliasName") == "alias");
+    static assert(isEmbeddedObjectMember!(BareEmbeddedTest, "userName"));
     
     static assert(hasMemberAnnotation!(Person, "moreInfo", OneToOne));
     static assert(getPropertyReferencedEntityName!(Person, "moreInfo") == "MoreInfo");
@@ -1301,4 +1410,43 @@ unittest {
         scope(exit) sess.close();
         assert(sess.get!TxStateTest(4) is null, "closing the session committed its transaction");
     }
+}
+
+unittest {
+    // a bare @Embedded maps like a deduced one: columns without a prefix (#158)
+    EntityMetaData schema = new SchemaInfoImpl!(EMName, BareEmbeddedTest);
+    assert(schema["BareEmbeddedTest"]["userName"].embedded);
+    assert(schema["BareEmbeddedTest"]["userName"].columnName == "");
+    assert(schema["BareEmbeddedTest"]["aliasName"].columnName == "alias");
+    DataSource ds = getUnitTestDataSource();
+    if (ds is null)
+        return; // DB tests disabled
+    SessionFactory factory = new SessionFactoryImpl(schema, getUnitTestDialect(), ds);
+    scope(exit) factory.close();
+    {
+        Connection conn = ds.getConnection();
+        scope(exit) conn.close();
+        factory.getDBMetaData().updateDBSchema(conn, true, true);
+        Statement stmt = conn.createStatement();
+        scope(exit) stmt.close();
+        stmt.executeUpdate("INSERT INTO bare_embedded_test (id, first_name, last_name, alias_first_name, alias_last_name) "
+                ~ "VALUES (2, 'Ann', 'Lee', 'Al', 'Bee')");
+    }
+    Session sess = factory.openSession();
+    scope(exit) sess.close();
+    auto u = new BareEmbeddedTest();
+    u.id = 1;
+    u.userName = new EMName();
+    u.userName.firstName = "John";
+    u.userName.lastName = "Smith";
+    u.aliasName = new EMName();
+    u.aliasName.firstName = "Jack";
+    u.aliasName.lastName = "Black";
+    sess.save(u);
+    sess.clear();
+    auto loaded = sess.get!BareEmbeddedTest(1);
+    assert(loaded.userName.firstName == "John" && loaded.userName.lastName == "Smith");
+    assert(loaded.aliasName.firstName == "Jack" && loaded.aliasName.lastName == "Black");
+    loaded = sess.get!BareEmbeddedTest(2);
+    assert(loaded.userName.firstName == "Ann" && loaded.aliasName.lastName == "Bee");
 }

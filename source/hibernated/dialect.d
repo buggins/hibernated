@@ -83,8 +83,14 @@ abstract class Dialect {
         assert(columnNames.length == referencedFieldNames.length);
         return "ALTER TABLE " ~ quoteIfNeeded(tableName) ~ " ADD CONSTRAINT " ~ quoteIfNeeded(indexName) ~ " FOREIGN KEY " ~ createFieldListSQL(columnNames) ~ " REFERENCES " ~ quoteIfNeeded(referencedTableName) ~ createFieldListSQL(referencedFieldNames);
     }
+    /// A query that returns a row if the table exists. This form is MySQL's: `SHOW TABLES LIKE` with `_`, `%`
+    /// and `\` escaped, since `LIKE` treats `_` and `%` as wildcards (#134); case follows the server's
+    /// `lower_case_table_names`, as for `SHOW TABLES`. Other dialects compare the name exactly.
     string getCheckTableExistsSQL(string tableName) {
-        return "SHOW TABLES LIKE " ~ quoteSqlString(tableName);
+        import std.array : replace;
+
+        immutable pattern = tableName.replace("\\", "\\\\").replace("_", "\\_").replace("%", "\\%");
+        return "SHOW TABLES LIKE " ~ quoteSqlString(pattern);
     }
     string getUniqueIndexItemSQL(string indexName, string[] columnNames) {
         return "UNIQUE INDEX " ~ quoteIfNeeded(indexName) ~ " " ~ createFieldListSQL(columnNames);
