@@ -35,10 +35,57 @@ class Warehouse {
     Address backupLocation;
 }
 
+// An embedded property named id next to an @Id: the @Id property is the key (#111). It used to be the embedded one,
+// silently, so load, update and remove used the wrong columns.
+class Depot {
+    @Id
+    long code;
+
+    string name;
+
+    Address id;
+}
+
 class EmbeddedTest : HibernateTest {
     override
     EntityMetaData buildSchema() {
-        return new SchemaInfoImpl!(Customer, Address, Warehouse);
+        return new SchemaInfoImpl!(Customer, Address, Warehouse, Depot);
+    }
+
+    @Test("embedded.named-id-is-no-key")
+    void embeddedNamedIdTest() {
+        Session sess = sessionFactory.openSession();
+        scope(exit) sess.close();
+
+        Depot d = new Depot();
+        d.code = 5;
+        d.name = "North";
+        d.id = new Address();
+        d.id.street = "1 Dock Road";
+        d.id.city = "Porto";
+        assert(sess.save(d).get!long == 5);
+
+        Depot other = new Depot();
+        other.code = 6;
+        other.name = "South";
+        other.id = new Address();
+        other.id.street = "1 Dock Road"; // the same address: it must not identify the row
+        other.id.city = "Porto";
+        sess.save(other);
+
+        sess.clear();
+        Depot loaded = sess.get!Depot(5L);
+        assert(loaded !is null && loaded.name == "North" && loaded.id.city == "Porto");
+        loaded.name = "North 2";
+        sess.update(loaded);
+        sess.clear();
+        assert(sess.get!Depot(5L).name == "North 2");
+        assert(sess.get!Depot(6L).name == "South"); // untouched by the update
+
+        sess.remove(sess.get!Depot(5L));
+        sess.clear();
+        assert(sess.get!Depot(5L) is null);
+        assert(sess.get!Depot(6L) !is null); // untouched by the remove
     }
 
     @Test("embedded.creation")

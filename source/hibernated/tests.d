@@ -263,6 +263,41 @@ version(unittest) {
         GeneratedCode info; // deduced as @Embedded
     }
 
+    // an embedded property named id is no key when the class has an @Id (#111)
+    @Entity
+    static class EmbeddedNamedIdTest {
+        @Id long code;
+        Address id; // deduced as @Embedded
+        string name;
+    }
+
+    // an embedded property named id in an embeddable is no key either: embeddables have none (#111)
+    @Embeddable
+    static class EmbeddableWithIdTest {
+        Address id; // deduced as @Embedded
+        string label;
+    }
+
+    // two keys: rejected (#111). @Transient keeps them out of the schema of this whole module, which is built in a
+    // module constructor; a unittest builds them through getEntityDef
+    @Entity @Transient
+    static class TwoIdsTest {
+        @Id long a;
+        @Id long b;
+    }
+
+    @Embeddable
+    static class TwoKeysPart {
+        long x;
+        long y;
+    }
+
+    @Entity @Transient
+    static class IdAndEmbeddedIdTest {
+        @Id long a;
+        @EmbeddedId TwoKeysPart k;
+    }
+
     // a generator that returns no value (#118)
     @Entity
     static class EmptyGeneratorTest {
@@ -614,6 +649,45 @@ unittest {
     sess.clear();
     assert(sess.get!GeneratedEmbeddedTest(1).info.code == e1.info.code);
     assert(sess.get!GeneratedEmbeddedTest(2).info.code == "given");
+}
+
+unittest {
+    // one key per entity (#111): an embedded property named id is no key next to an @Id, and a second key is an
+    // error instead of silently replacing the first
+    import std.exception : collectException;
+    EntityMetaData schema = new SchemaInfoImpl!(EmbeddedNamedIdTest, Address, EmbeddableWithIdTest);
+    assert(schema["EmbeddedNamedIdTest"].getKeyProperty().propertyName == "code");
+    assert(!schema["EmbeddedNamedIdTest"]["id"].key);
+    assert(!schema["EmbeddableWithIdTest"]["id"].key);
+    assert(schema["EmbeddableWithIdTest"].getKeyProperty() is null);
+
+    auto twoIds = collectException!MappingException(mixin(getEntityDef!TwoIdsTest));
+    assert(twoIds !is null && twoIds.msg == "Entity TwoIdsTest has more than one key: a and b", twoIds is null ? "" : twoIds.msg);
+    auto idAndEmbedded = collectException!MappingException(mixin(getEntityDef!IdAndEmbeddedIdTest));
+    assert(idAndEmbedded !is null && idAndEmbedded.msg == "Entity IdAndEmbeddedIdTest has more than one key: a and k",
+            idAndEmbedded is null ? "" : idAndEmbedded.msg);
+
+    DataSource ds = getUnitTestDataSource();
+    if (ds is null)
+        return; // DB tests disabled
+    SessionFactory factory = new SessionFactoryImpl(schema, getUnitTestDialect(), ds);
+    scope(exit) factory.close();
+    {
+        Connection conn = ds.getConnection();
+        scope(exit) conn.close();
+        factory.getDBMetaData().updateDBSchema(conn, true, true);
+    }
+    Session sess = factory.openSession();
+    scope(exit) sess.close();
+    auto e = new EmbeddedNamedIdTest();
+    e.code = 7;
+    e.name = "seven";
+    e.id = new Address();
+    e.id.city = "Lisbon";
+    sess.save(e);
+    sess.clear();
+    auto loaded = sess.get!EmbeddedNamedIdTest(7L);
+    assert(loaded !is null && loaded.name == "seven" && loaded.id.city == "Lisbon");
 }
 
 unittest {
