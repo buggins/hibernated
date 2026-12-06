@@ -3242,6 +3242,9 @@ string getPropertyDef(T, string m)() {
     immutable bool isObject = isObjectMember!(T, m);
     immutable bool isCollection = isCollectionMember!(T, m);
     immutable bool isEmbedded = isEmbeddedObjectMember!(T, m);
+    // without this check such a property was silently mapped as @ManyToOne or as a plain column (#160)
+    static assert(isEmbedded || isCollection || !hasOneOfMemberAnnotations!(T, m, Embedded, EmbeddedId),
+            T.stringof ~ "." ~ m ~ ": @Embedded or @EmbeddedId property can be only class with @Embeddable annotation");
     immutable bool isOneToOne = hasMemberAnnotation!(T, m, OneToOne);
     immutable bool isManyToOne = hasMemberAnnotation!(T, m, ManyToOne);
     immutable bool isManyToMany = hasMemberAnnotation!(T, m, ManyToMany);
@@ -3260,7 +3263,7 @@ string getPropertyDef(T, string m)() {
         }
 
     } else static if (isCollection) {
-        static assert(!isEmbedded && !isOneToOne && !isManyToOne, "Collection object array or LazyCollection! cannot be marked as @Embedded, @OneToOne, or @ManyToOne");
+        static assert(!hasOneOfMemberAnnotations!(T, m, Embedded, EmbeddedId) && !isOneToOne && !isManyToOne, "Collection object array or LazyCollection! cannot be marked as @Embedded, @EmbeddedId, @OneToOne, or @ManyToOne");
         static if (isManyToMany) {
             return getManyToManyPropertyDef!(T, m);
         } else {
@@ -3320,6 +3323,9 @@ string getEntityDef(T)() {
                 immutable bool typeSupported = (isSupportedSimpleType!(T, m) || isObjectMember!(T, m) || isCollectionMember!(T, m));
                 immutable bool isMainProp = isMainMemberForProperty!(T,m) && !hasMemberAnnotation!(T, m, Transient);
                 //pragma( msg, entityName ~ ":" ~ tableName ~ "." ~ m ~ ": typeSupported: " ~ (typeSupported ? "true" : "false") ~ " isMainProp: " ~ (isMainProp ? "true" : "false") )
+                // a member of another type (a struct, ...) isn't mapped: it mustn't claim to be embedded (#160)
+                static assert(typeSupported || !isMainProp || !hasOneOfMemberAnnotations!(T, m, Embedded, EmbeddedId),
+                        T.stringof ~ "." ~ m ~ ": @Embedded or @EmbeddedId property can be only class with @Embeddable annotation");
                 static if (typeSupported && isMainProp) {
 
                     immutable string propertyDef = getPropertyDef!(T, m)();
