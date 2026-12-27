@@ -45,6 +45,9 @@ class Generated3 {
     @Generator(UUID_GENERATOR)
     string token;
 
+    @Generator("1.5")
+    double rate; // NaN in a new object: not set (#170)
+
     string name;
 }
 
@@ -64,18 +67,20 @@ class GeneratedTest : HibernateTest {
         g.name = "Bob";
         sess.save(g);
         assert(g.token.length == 36, g.token); // a UUID
+        assert(g.rate == 1.5);
 
         Generated3 given = new Generated3();
         given.myId = 2;
         given.token = "given";
+        given.rate = -0.25;
         given.name = "Barb";
         sess.save(given);
-        assert(given.token == "given"); // a set value is kept
+        assert(given.token == "given" && given.rate == -0.25); // a set value is kept
 
         sess.close();
         sess = sessionFactory.openSession();
-        assert(sess.get!Generated3(1).token == g.token);
-        assert(sess.get!Generated3(2).token == "given");
+        assert(sess.get!Generated3(1).token == g.token && sess.get!Generated3(1).rate == 1.5);
+        assert(sess.get!Generated3(2).token == "given" && sess.get!Generated3(2).rate == -0.25);
     }
 
     @Test("generated.primary-generated")

@@ -1903,7 +1903,14 @@ static immutable string[] ColumnTypeIsSetCode =
      ];
 
 string getColumnTypeIsSetCode(T, string m)() {
-    return substituteParam(ColumnTypeIsSetCode[getPropertyMemberType!(T,m)()], getPropertyReadCode!(T,m)());
+    enum memberType = getPropertyMemberType!(T,m)();
+    // NaN, the default of a new object's float or double, isn't a value that keeps a @Generator from running (#170).
+    // Only with a @Generator: update leaves out unset @Generated columns, and there NaN is a value.
+    static if (hasMemberAnnotation!(T, m, Generator)
+            && (memberType == PropertyMemberType.FLOAT_TYPE || memberType == PropertyMemberType.DOUBLE_TYPE))
+        return format("(%1$s < 0 || %1$s > 0)", getPropertyReadCode!(T,m)());
+    else
+        return substituteParam(ColumnTypeIsSetCode[memberType], getPropertyReadCode!(T,m)());
 }
 
 static immutable string[] ColumnTypeIsNullCode =
