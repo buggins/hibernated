@@ -63,4 +63,49 @@ class TableExistsTest : HibernateTest {
         TableExistsTarget loaded = sess.createQuery("FROM TableExistsTarget WHERE id = 1").uniqueResult!TableExistsTarget();
         assert(loaded !is null && loaded.name == "target");
     }
+
+    /// MySQL with `NO_BACKSLASH_ESCAPES`: the check still finds the table (and not the decoys), so a second
+    /// `updateDBSchema` doesn't try to create it again (#163).
+    @Test("tableexists.mysql-no-backslash-escapes")
+    void mysqlNoBackslashEscapesTest() {
+        version (USE_MYSQL) {
+            if (cast(MySQLDialect) buildDialect() is null)
+                return; // the "full" configuration runs SQLite
+            DataSource ds = buildDataSource(connectionParams);
+            Connection conn = ds.getConnection();
+            scope (exit)
+                conn.close();
+            Statement stmt = conn.createStatement();
+            scope (exit)
+                stmt.close();
+            string oldMode;
+            // where table names are case-sensitive, a table differing only in case is another table
+            bool caseSensitive;
+            {
+                ResultSet rs = stmt.executeQuery("SELECT @@SESSION.sql_mode, @@lower_case_table_names");
+                scope (exit)
+                    rs.close();
+                rs.next();
+                oldMode = rs.getString(1);
+                caseSensitive = rs.getInt(2) == 0;
+            }
+            stmt.executeUpdate("SET SESSION sql_mode = CONCAT(@@SESSION.sql_mode, ',NO_BACKSLASH_ESCAPES')");
+            // the pooled connection goes back to the pool: restore its mode
+            scope (exit)
+                stmt.executeUpdate("SET SESSION sql_mode = '" ~ oldMode ~ "'");
+            stmt.executeUpdate("DROP TABLE IF EXISTS hdt_a_b");
+            if (caseSensitive)
+                stmt.executeUpdate("CREATE TABLE IF NOT EXISTS HDT_A_B (id INT)");
+            scope (exit)
+                if (caseSensitive)
+                    stmt.executeUpdate("DROP TABLE IF EXISTS HDT_A_B");
+
+            DBInfo target = new DBInfo(buildDialect(), new SchemaInfoImpl!(TableExistsTarget));
+            // the decoys hdt_axb and (case-sensitive servers) HDT_A_B exist
+            assert(target.getExistingTables(conn).length == 0, "hdt_a_b reported as existing");
+            target.updateDBSchema(conn, false, true);
+            assert(target.getExistingTables(conn) == ["hdt_a_b"], "hdt_a_b not found with NO_BACKSLASH_ESCAPES");
+            target.updateDBSchema(conn, false, true); // finds it: no second CREATE TABLE
+        }
+    }
 }
