@@ -158,7 +158,8 @@ jobs:
           --health-retries 3
 
       clickhouse:
-        image: clickhouse/clickhouse-server
+        # -alpine: the plain image has no shell since 26.12.9, and the health check runs in one
+        image: clickhouse/clickhouse-server:latest-alpine
         ports: [9000]
         env:
           CLICKHOUSE_SKIP_USER_SETUP: 1
