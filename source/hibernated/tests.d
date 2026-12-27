@@ -298,6 +298,20 @@ version(unittest) {
         @EmbeddedId TwoKeysPart k;
     }
 
+    // a generator of a part of an @EmbeddedId key doesn't run: the key is the caller's (#164)
+    @Embeddable
+    static class GeneratedKeyPart {
+        long shop;
+        @Generator("99L")
+        long no;
+    }
+
+    @Entity
+    static class GeneratedKeyPartTest {
+        @EmbeddedId GeneratedKeyPart key;
+        string text;
+    }
+
     // a generator that returns no value (#118)
     @Entity
     static class EmptyGeneratorTest {
@@ -688,6 +702,44 @@ unittest {
     sess.clear();
     auto loaded = sess.get!EmbeddedNamedIdTest(7L);
     assert(loaded !is null && loaded.name == "seven" && loaded.id.city == "Lisbon");
+}
+
+unittest {
+    // save and persist don't run the generators of the parts of an @EmbeddedId key (#164)
+    EntityMetaData schema = new SchemaInfoImpl!(GeneratedKeyPart, GeneratedKeyPartTest);
+    DataSource ds = getUnitTestDataSource();
+    if (ds is null)
+        return; // DB tests disabled
+    SessionFactory factory = new SessionFactoryImpl(schema, getUnitTestDialect(), ds);
+    scope(exit) factory.close();
+    {
+        Connection conn = ds.getConnection();
+        scope(exit) conn.close();
+        factory.getDBMetaData().updateDBSchema(conn, true, true);
+    }
+    Session sess = factory.openSession();
+    scope(exit) sess.close();
+    auto saved = new GeneratedKeyPartTest();
+    saved.key = new GeneratedKeyPart();
+    saved.key.shop = 1;
+    saved.key.no = 0; // a valid key part, though "unset" for a generator
+    saved.text = "saved";
+    sess.save(saved);
+    assert(saved.key.no == 0);
+    auto persisted = new GeneratedKeyPartTest();
+    persisted.key = new GeneratedKeyPart();
+    persisted.key.shop = 2;
+    persisted.text = "persisted";
+    sess.persist(persisted);
+    assert(persisted.key.no == 0);
+    sess.clear();
+    auto k = new GeneratedKeyPart();
+    k.shop = 1;
+    auto loaded = sess.get!GeneratedKeyPartTest(k);
+    assert(loaded !is null && loaded.text == "saved");
+    k.shop = 2;
+    loaded = sess.get!GeneratedKeyPartTest(k);
+    assert(loaded !is null && loaded.text == "persisted");
 }
 
 unittest {

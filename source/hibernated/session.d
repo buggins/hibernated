@@ -837,14 +837,16 @@ class SessionImpl : Session {
     /// Runs the `@Generator` of each property other than the key that isn't set, also in embedded objects that
     /// aren't null (#114); `save` and `persist` call it just before the insert, once the key is settled. A
     /// generator that returns no value (an empty `Variant`) leaves its property unset. The key's generator runs
-    /// in `save` as before.
+    /// in `save` as before; the parts of an `@EmbeddedId` are the caller's, their generators don't run (#164).
     private void generateNonKeyValues(Object obj, const EntityInfo info) {
         foreach (p; info) {
+            if (p.key)
+                continue;
             if (p.embedded) {
                 Object em = p.getObjectFunc(obj);
                 if (em !is null)
                     generateNonKeyValues(em, p.referencedEntity);
-            } else if (!p.key && p.generatorFunc !is null && !p.isSetFunc(obj)) {
+            } else if (p.generatorFunc !is null && !p.isSetFunc(obj)) {
                 Variant value = p.generatorFunc(conn, p);
                 if (!isNullVariant(value))
                     p.setFunc(obj, value);
