@@ -83,14 +83,21 @@ abstract class Dialect {
         assert(columnNames.length == referencedFieldNames.length);
         return "ALTER TABLE " ~ quoteIfNeeded(tableName) ~ " ADD CONSTRAINT " ~ quoteIfNeeded(indexName) ~ " FOREIGN KEY " ~ createFieldListSQL(columnNames) ~ " REFERENCES " ~ quoteIfNeeded(referencedTableName) ~ createFieldListSQL(referencedFieldNames);
     }
-    /// A query that returns a row if the table exists. This form is MySQL's: `SHOW TABLES LIKE` with `_`, `%`
-    /// and `\` escaped, since `LIKE` treats `_` and `%` as wildcards (#134); case follows the server's
-    /// `lower_case_table_names`, as for `SHOW TABLES`. Other dialects compare the name exactly.
+    /// A query that returns a row if the table exists. This form is MySQL's (and MariaDB's); other dialects
+    /// override it.
+    ///
+    /// It compares the name exactly, in `information_schema` of the current database: `SHOW TABLES LIKE` treats
+    /// `_` and `%` as wildcards (#134), and no `LIKE` escape works in every server and `sql_mode` (MySQL 8 has
+    /// none with `NO_BACKSLASH_ESCAPES`, #163). The name is written as hex literals, which read the same in every
+    /// `sql_mode` and connection charset. Case follows `lower_case_table_names`, as for `SHOW TABLES`: exact
+    /// when it is 0 (the binary compare; the columns of MySQL 5.7 and MariaDB ignore case), otherwise ignored.
     string getCheckTableExistsSQL(string tableName) {
-        import std.array : replace;
+        import std.format : format;
 
-        immutable pattern = tableName.replace("\\", "\\\\").replace("_", "\\_").replace("%", "\\%");
-        return "SHOW TABLES LIKE " ~ quoteSqlString(pattern);
+        immutable hex = format("X'%(%02X%)'", cast(const(ubyte)[]) tableName);
+        return "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()"
+            ~ " AND TABLE_NAME = _utf8mb3 " ~ hex
+            ~ " AND (@@lower_case_table_names <> 0 OR CAST(TABLE_NAME AS BINARY) = " ~ hex ~ ")";
     }
     string getUniqueIndexItemSQL(string indexName, string[] columnNames) {
         return "UNIQUE INDEX " ~ quoteIfNeeded(indexName) ~ " " ~ createFieldListSQL(columnNames);

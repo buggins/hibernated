@@ -242,10 +242,13 @@ unittest {
 	assert(dialect.quoteSqlString("a\\b\0c\"d\te\r\x07") == `'a\\b\0c"d\te\r` ~ "\x07'"); // #113
 	assert(dialect.quoteIfNeeded("blabla") == "blabla");
 	assert(dialect.quoteIfNeeded("true") == "`true`");
-	// _ and % are LIKE wildcards: escaped, so only the table itself matches (#134)
-	assert(dialect.getCheckTableExistsSQL("role_users") == `SHOW TABLES LIKE 'role\\_users'`);
-	assert(dialect.getCheckTableExistsSQL("a%b\\c") == `SHOW TABLES LIKE 'a\\%b\\\\c'`);
-	assert(dialect.getCheckTableExistsSQL("users") == `SHOW TABLES LIKE 'users'`);
+	// the table name is compared exactly, without LIKE (#134), as hex literals, which every sql_mode and charset
+	// reads the same (#163)
+	assert(dialect.getCheckTableExistsSQL("a_b") == "SELECT TABLE_NAME FROM information_schema.TABLES"
+		~ " WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = _utf8mb3 X'615F62'"
+		~ " AND (@@lower_case_table_names <> 0 OR CAST(TABLE_NAME AS BINARY) = X'615F62')");
+	import std.algorithm.searching : canFind;
+	assert(dialect.getCheckTableExistsSQL("a\\b'\u0431").canFind("_utf8mb3 X'615C6227D0B1'")); // UTF-8 bytes
 }
 
 private string getImplicitDefaultByType(SqlType sqlType) {
