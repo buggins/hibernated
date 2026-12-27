@@ -197,8 +197,9 @@ struct Generated {
  *
  * `Session.save` runs it when the property isn't set (0, `null`, an empty `Nullable`, ...): for the key, and also
  * for other properties, including those of embedded objects that aren't null (#114); `Session.persist` runs those of
- * the other properties. For a property other than the key, a generator that returns no value (`Variant()`) leaves
- * it unset; for the key, `save` then fails.
+ * the other properties. It doesn't run for the parts of an `@EmbeddedId` key, which the caller sets (#164). For a
+ * property other than the key, a generator that returns no value (`Variant()`) leaves it unset; for the key, `save`
+ * then fails.
  */
 struct Generator {
     string code;

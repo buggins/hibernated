@@ -49,10 +49,29 @@ class Invoice {
     int amountE4;
 }
 
+// A composite key with a generator on a part: it must not run, the key is the caller's (#164).
+@Embeddable
+class ShipmentId {
+    long shop;
+    @Generator("99L")
+    long no;
+
+    bool opEquals(const ShipmentId o) const @safe {
+        return shop == o.shop && no == o.no;
+    }
+}
+
+@Entity
+class Shipment {
+    @EmbeddedId
+    ShipmentId shipmentId;
+    string text;
+}
+
 class EmbeddedIdTest : HibernateTest {
     override
     EntityMetaData buildSchema() {
-        return new SchemaInfoImpl!(Invoice, InvoiceId, Vendor);
+        return new SchemaInfoImpl!(Invoice, InvoiceId, Vendor, Shipment, ShipmentId);
     }
 
     @Test("embeddedid.creation")
@@ -201,5 +220,35 @@ class EmbeddedIdTest : HibernateTest {
         // Make sure that the entity picks up the out-of-session changes.
         sess.refresh(invoice);
         assert(invoice.currency == "USD");
+    }
+
+    @Test("embeddedid.no-generator-in-key")
+    void noGeneratorInKeyTest() {
+        Session sess = sessionFactory.openSession();
+        scope(exit) sess.close();
+
+        Shipment s1 = new Shipment();
+        s1.shipmentId = new ShipmentId();
+        s1.shipmentId.shop = 1;
+        s1.shipmentId.no = 0; // a valid key part, though "unset" for a generator
+        s1.text = "saved";
+        sess.save(s1);
+        assert(s1.shipmentId.no == 0);
+
+        Shipment s2 = new Shipment();
+        s2.shipmentId = new ShipmentId();
+        s2.shipmentId.shop = 2;
+        s2.text = "persisted";
+        sess.persist(s2);
+        assert(s2.shipmentId.no == 0);
+
+        sess.clear();
+        ShipmentId k = new ShipmentId();
+        k.shop = 1;
+        Shipment loaded = sess.get!Shipment(k);
+        assert(loaded !is null && loaded.text == "saved");
+        k.shop = 2;
+        loaded = sess.get!Shipment(k);
+        assert(loaded !is null && loaded.text == "persisted");
     }
 }
