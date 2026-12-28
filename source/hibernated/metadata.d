@@ -3499,9 +3499,18 @@ abstract class SchemaInfo : EntityMetaData {
     }
 
     private void appendCommaDelimitedList(ref string buf, string data) const {
+        if (data.length == 0)
+            return; // an embedded object whose only fields are unset @Generated ones (#172)
         if (buf.length != 0)
             buf ~= ", ";
         buf ~= data;
+    }
+
+    /// The embedded object of property `pi` in `obj`, or a new one when it is null: which columns are written
+    /// depends on its values (unset `@Generated` ones are left out), so column lists need it, too (#172).
+    private static Object embeddedObject(const PropertyInfo pi, Object obj) {
+        Object em = pi.getObjectFunc(obj);
+        return em is null ? pi.referencedEntity.createEntity() : em;
     }
 
     /**
@@ -3540,7 +3549,7 @@ abstract class SchemaInfo : EntityMetaData {
                 continue;
             if (pi.embedded) {
                 auto emei = pi.referencedEntity;
-                appendCommaDelimitedList(query, getAllFieldListForUpdate(obj, dialect, emei, exceptKey, pi.columnName == "" ? "" : pi.columnName ~ "_"));
+                appendCommaDelimitedList(query, getAllFieldListForUpdate(embeddedObject(pi, obj), dialect, emei, exceptKey, pi.columnName == "" ? "" : pi.columnName ~ "_"));
             } else if (pi.oneToOne || pi.manyToOne) {
                 if (pi.columnName != null && !isEmbeddedKeyColumn(ei, pi.columnName)) {
                     // read FK column
@@ -3567,7 +3576,7 @@ abstract class SchemaInfo : EntityMetaData {
                 continue;
             if (pi.embedded) {
                 auto emei = pi.referencedEntity;
-                appendCommaDelimitedList(query, getAllFieldListForInsert(obj, dialect, emei, exceptKey, pi.columnName == "" ? "" : pi.columnName ~ "_"));
+                appendCommaDelimitedList(query, getAllFieldListForInsert(embeddedObject(pi, obj), dialect, emei, exceptKey, pi.columnName == "" ? "" : pi.columnName ~ "_"));
             } else if (pi.oneToOne || pi.manyToOne) {
                 if (pi.columnName != null && !isEmbeddedKeyColumn(ei, pi.columnName)) {
                     // read FK column
@@ -3641,7 +3650,7 @@ abstract class SchemaInfo : EntityMetaData {
                 continue;
             if (pi.embedded) {
                 auto emei = pi.referencedEntity;
-                appendCommaDelimitedList(query, getAllFieldPlaceholderList(obj, emei));
+                appendCommaDelimitedList(query, getAllFieldPlaceholderList(embeddedObject(pi, obj), emei));
             } else if (pi.oneToOne || pi.manyToOne) {
                 if (pi.columnName != null && !isEmbeddedKeyColumn(ei, pi.columnName)) {
                     // read FK column
@@ -3702,9 +3711,7 @@ abstract class SchemaInfo : EntityMetaData {
                 auto emei = pi.referencedEntity;
                 //writeln("getting embedded entity " ~ emei.name);
                 assert(pi.getObjectFunc !is null, "No getObjectFunc defined for embedded entity " ~ emei.name);
-                Object em = pi.getObjectFunc(obj);
-                if (em is null)
-                    em = emei.createEntity();
+                Object em = embeddedObject(pi, obj);
                 assert(em !is null, "embedded object is null");
                 //writeln("writing embedded entity " ~ emei.name);
                 int columnsWritten = writeAllColumns(em, w, startColumn + columnCount);
