@@ -162,6 +162,8 @@ public:
     alias SetCollectionFunc = void function(Object, Object[]);
     /// returns true if Lazy! or LazyCollection! property is loaded (no loader delegate set).
     alias IsLoadedFunc = bool function(Object);
+    /// returns the object whose method loads the LazyCollection! property, null if it is loaded
+    package alias LoaderContextFunc = const(void)* function(Object);
     /// returns new generated value for property
     alias GeneratorFunc = Variant function(Connection conn, const PropertyInfo prop);
 
@@ -211,6 +213,7 @@ public:
     immutable SetObjectDelegateFunc setObjectDelegateFunc;
     immutable SetCollectionDelegateFunc setCollectionDelegateFunc;
     immutable IsLoadedFunc isLoadedFunc;
+    package immutable LoaderContextFunc loaderContextFunc; // for a lazy @ManyToMany
     immutable GeneratorFunc generatorFunc;
 
     /// For an embedded property: the column of `part`, a property of the embedded class, with the column prefix.
@@ -236,7 +239,8 @@ public:
             SetCollectionDelegateFunc setCollectionDelegateFunc = null,
             IsLoadedFunc isLoadedFunc = null,
             bool lazyLoad = false, bool collection = false,
-            JoinTableInfo joinTable = null) {
+            JoinTableInfo joinTable = null,
+            LoaderContextFunc loaderContextFunc = null) {
         this.propertyName = propertyName;
         this.columnName = columnName;
         this.columnType = cast(immutable Type)columnType;
@@ -264,6 +268,7 @@ public:
         this.getCollectionFunc = getCollectionFunc;
         this.setCollectionFunc = setCollectionFunc;
         this.isLoadedFunc = isLoadedFunc;
+        this.loaderContextFunc = loaderContextFunc;
         this._joinTable = joinTable;
         this.uniqueIndex = uniqueIndex;
     }
@@ -2499,17 +2504,17 @@ string getLazyPropertyObjectWriteCode(T, string m)() {
     }
 }
 
-string getLazyPropertyLoadedCode(T, string m)() {
+string getLazyPropertyLoadedCode(T, string m, string loaded = "loaded")() {
     immutable PropertyMemberKind kind = getPropertyMemberKind!(T, m)();
     final switch (kind) {
         case PropertyMemberKind.FIELD_MEMBER:
-            return "entity." ~ m ~ ".loaded";
+            return "entity." ~ m ~ "." ~ loaded;
         case PropertyMemberKind.GETTER_MEMBER:
-            return "entity." ~ m ~ "().loaded";
+            return "entity." ~ m ~ "()." ~ loaded;
         case PropertyMemberKind.PROPERTY_MEMBER:
-            return "entity." ~ m ~ ".loaded";
+            return "entity." ~ m ~ "." ~ loaded;
         case PropertyMemberKind.LAZY_MEMBER:
-            return "entity." ~ m ~ ".loaded";
+            return "entity." ~ m ~ "." ~ loaded;
         case PropertyMemberKind.UNSUPPORTED_MEMBER:
             assert(false, "Unsupported member kind " ~ T.stringof ~ "." ~ m);
     }
@@ -2988,6 +2993,12 @@ string getManyToManyPropertyDef(T, immutable string m)() {
             "    " ~ entityClassName ~ " entity = cast(" ~ entityClassName ~ ")obj; \n" ~
             "    return " ~ getLazyPropertyLoadedCode!(T,m) ~ ";\n" ~
             " }\n";
+    immutable string loaderContextFuncDef = !isLazy ? "null" :
+    "\n" ~
+        "function(Object obj) { \n" ~
+            "    " ~ entityClassName ~ " entity = cast(" ~ entityClassName ~ ")obj; \n" ~
+            "    return " ~ getLazyPropertyLoadedCode!(T, m, "loaderContext") ~ ";\n" ~
+            " }\n";
 
     return "    new PropertyInfo(" ~
             quoteString(propertyName) ~ ", " ~
@@ -3018,7 +3029,8 @@ string getManyToManyPropertyDef(T, immutable string m)() {
             isLoadedFuncDef ~ ", " ~
             quoteBool(isLazy) ~ ", " ~ // lazy
             "true" ~ ", " ~ // is collection
-            joinTableCode ~
+            joinTableCode ~ ", " ~
+            loaderContextFuncDef ~
             ")";
 }
 

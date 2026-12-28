@@ -2002,3 +2002,353 @@ unittest {
     loaded = sess.get!BareEmbeddedTest(2);
     assert(loaded.userName.firstName == "Ann" && loaded.aliasName.lastName == "Bee");
 }
+
+version (unittest) {
+    // collections whose links the session remembers (update writes only what changed)
+    @Entity
+    static class LinkUser {
+        @Id long id;
+        string name;
+        @ManyToMany LazyCollection!LinkRole roles;
+    }
+
+    @Entity
+    static class LinkRole {
+        @Id long id;
+        string name;
+        @ManyToMany LazyCollection!LinkUser users;
+    }
+}
+
+unittest {
+    // update writes the links that changed since the session read or wrote the collection, and leaves others alone
+    import std.algorithm : map;
+    import std.array : array;
+    import std.exception : assertThrown;
+    EntityMetaData schema = new SchemaInfoImpl!(LinkUser, LinkRole);
+    DataSource ds = getUnitTestDataSource();
+    if (ds is null)
+        return; // DB tests disabled
+    SessionFactory factory = new SessionFactoryImpl(schema, getUnitTestDialect(), ds);
+    scope(exit) factory.close();
+    {
+        Connection conn = ds.getConnection();
+        scope(exit) conn.close();
+        factory.getDBMetaData().updateDBSchema(conn, true, true);
+    }
+    T create(T)(long id) {
+        T res = new T();
+        res.id = id;
+        res.name = "x";
+        return res;
+    }
+    // Every statement runs on the session's connection: the pool may have one only.
+    void execute(Session sess, string sql) {
+        sess.doWork((Connection conn) {
+            Statement stmt = conn.createStatement();
+            scope(exit) stmt.close();
+            stmt.executeUpdate(sql);
+        });
+    }
+    long[] stored(Session sess, long user = 1) {
+        long[] res;
+        sess.doWork((Connection conn) {
+            Statement stmt = conn.createStatement();
+            scope(exit) stmt.close();
+            ResultSet rs = stmt.executeQuery("SELECT link_role_fk FROM link_role_link_users WHERE link_user_fk="
+                    ~ to!string(user) ~ " ORDER BY link_role_fk");
+            scope(exit) rs.close();
+            while (rs.next())
+                res ~= rs.getLong(1);
+        });
+        return res;
+    }
+    // what another session or program does meanwhile
+    void link(Session sess, long role) {
+        execute(sess, "INSERT INTO link_role_link_users (link_role_fk, link_user_fk) VALUES (" ~ to!string(role) ~ ", 1)");
+    }
+    void unlink(Session sess, long role) {
+        execute(sess, "DELETE FROM link_role_link_users WHERE link_user_fk=1 AND link_role_fk=" ~ to!string(role));
+    }
+    void run(void delegate(Session, LinkUser, LinkRole[]) test) {
+        Session sess = factory.openSession();
+        scope(exit) sess.close();
+        execute(sess, "DELETE FROM link_role_link_users");
+        link(sess, 1);
+        LinkRole[] roles = sess.createQuery("FROM LinkRole ORDER BY id").list!LinkRole();
+        test(sess, sess.get!LinkUser(1L), roles);
+    }
+    {
+        Session sess = factory.openSession();
+        scope(exit) sess.close();
+        LinkRole[] roles;
+        foreach (long id; 1 .. 5) {
+            roles ~= create!LinkRole(id);
+            sess.save(roles[$ - 1]);
+        }
+        auto u = create!LinkUser(1);
+        u.roles = [roles[0], roles[1]];
+        sess.save(u);
+        assert(stored(sess) == [1, 2]);
+        // saved in this session: a link added since stays, a removed one is deleted
+        link(sess, 3);
+        u.roles = [roles[0]];
+        sess.update(u);
+        assert(stored(sess) == [1, 3]);
+        // the role was saved without users: updating it keeps the link
+        sess.update(roles[0]);
+        assert(stored(sess) == [1, 3]);
+    }
+    run((sess, u, roles) {
+        // the other side of the relation adds a link; the user's collection, loaded before, doesn't have it
+        assert(u.roles.get().map!(r => r.id).array == [1]);
+        roles[1].users.get() ~= u;
+        sess.update(roles[1]);
+        assert(stored(sess) == [1, 2]);
+        sess.update(u);
+        assert(stored(sess) == [1, 2]);
+        // both sides get the same link
+        u.roles.get() ~= roles[2];
+        roles[2].users.get() ~= u;
+        sess.update(u);
+        sess.update(roles[2]);
+        assert(stored(sess) == [1, 2, 3]);
+        // a link that was there already when it was added can be removed
+        link(sess, 4);
+        u.roles.get() ~= roles[3];
+        sess.update(u);
+        u.roles = u.roles.get()[0 .. $ - 1];
+        sess.update(u);
+        assert(stored(sess) == [1, 2, 3]);
+        // both sides lose it
+        u.roles = [roles[0]];
+        roles[2].users = (LinkUser[]).init;
+        sess.update(roles[2]);
+        sess.update(u);
+        assert(stored(sess) == [1, 2]);
+    });
+    run((sess, u, roles) {
+        // a link that another program deleted isn't written again; changes are written once
+        assert(u.roles.get().length == 1);
+        unlink(sess, 1);
+        u.roles.get() ~= roles[3];
+        sess.update(u);
+        assert(stored(sess) == [4]);
+        unlink(sess, 4);
+        sess.update(u);
+        assert(stored(sess) == []);
+    });
+    run((sess, u, roles) {
+        // a collection that isn't loaded is left alone and not loaded
+        sess.update(u);
+        assert(!u.roles.loaded);
+        assert(stored(sess) == [1]);
+        // assigned without loading: it replaces all links
+        link(sess, 2);
+        u.roles = [roles[1], roles[2]];
+        sess.update(u);
+        assert(stored(sess) == [2, 3]);
+        // from then on only changes are written
+        link(sess, 4);
+        sess.update(u);
+        assert(stored(sess) == [2, 3, 4]);
+        unlink(sess, 4);
+        // a query sets the collection to be loaded again, with the links stored then
+        assert(sess.createQuery("FROM LinkUser").uniqueResult!LinkUser() is u);
+        link(sess, 4);
+        assert(u.roles.get().length == 3);
+        u.roles = [roles[3]];
+        sess.update(u);
+        assert(stored(sess) == [4]);
+        // not loaded again after the query: what was known before doesn't count
+        sess.createQuery("FROM LinkUser").uniqueResult!LinkUser();
+        link(sess, 1);
+        u.roles = [roles[1]];
+        sess.update(u);
+        assert(stored(sess) == [2]);
+    });
+    run((sess, u, roles) {
+        // an object that this session didn't read or save: the links become those of the collection
+        auto copy = create!LinkUser(1);
+        link(sess, 3);
+        copy.roles = [roles[1]];
+        sess.update(copy);
+        assert(stored(sess) == [2]);
+        link(sess, 3);
+        sess.update(copy);
+        assert(stored(sess) == [2]);
+    });
+    run((sess, u, roles) {
+        // read into an object of the caller's while the session has another one
+        foreach (loaded; [false, true]) {
+            if (loaded)
+                assert(u.roles.get().length == 1);
+            auto copy = new LinkUser();
+            sess.load(copy, 1L);
+            assert(copy !is u && copy.roles.get().length == 1);
+            link(sess, 2);
+            copy.roles.get() ~= roles[2];
+            sess.update(copy);
+            assert(stored(sess) == [1, 2, 3]);
+            unlink(sess, 2);
+            unlink(sess, 3);
+        }
+    });
+    run((sess, u, roles) {
+        // the links written in a transaction that is rolled back are written again
+        if (!getUnitTestDialect().supportsTransactions())
+            return;
+        assert(u.roles.get().length == 1);
+        Transaction tx = sess.beginTransaction();
+        u.roles.get() ~= roles[1];
+        sess.update(u);
+        tx.rollback();
+        assert(stored(sess) == [1]);
+        sess.update(u);
+        assert(stored(sess) == [1, 2]);
+    });
+    run((sess, u, roles) {
+        // removed and saved again
+        assert(u.roles.get().length == 1);
+        sess.remove(u);
+        assert(stored(sess) == []);
+        sess.save(u);
+        assert(stored(sess) == [1]);
+    });
+    run((sess, u, roles) {
+        // a failed update writes the rest when it's repeated
+        assert(u.roles.get().length == 1);
+        u.roles = [roles[1]];
+        execute(sess, "CREATE TRIGGER no_links BEFORE INSERT ON link_role_link_users BEGIN SELECT RAISE(ABORT, 'no'); END");
+        assertThrown!Exception(sess.update(u));
+        assert(stored(sess) == []); // the removed link is deleted first
+        execute(sess, "DROP TRIGGER no_links");
+        sess.update(u);
+        assert(stored(sess) == [2]);
+    });
+    // Inserting a link to `role` fails until `undo` is called.
+    void failInsert(Session sess, long role) {
+        execute(sess, "CREATE TRIGGER no_links BEFORE INSERT ON link_role_link_users WHEN NEW.link_role_fk=" ~ to!string(role)
+                ~ " BEGIN SELECT RAISE(ABORT, 'no'); END");
+    }
+    void undo(Session sess) {
+        execute(sess, "DROP TRIGGER no_links");
+    }
+    run((sess, u, roles) {
+        // the collection as it was before a failed update: the link that it deleted is written again
+        u.roles.get();
+        u.roles = [roles[1]];
+        failInsert(sess, 2);
+        assertThrown!Exception(sess.update(u));
+        undo(sess);
+        u.roles = [roles[0]];
+        sess.update(u);
+        assert(stored(sess) == [1]);
+    });
+    {
+        // more links than one statement writes: the ones written before a failure can be removed
+        Session sess = factory.openSession();
+        scope(exit) sess.close();
+        LinkRole[] many;
+        foreach (long id; 1000 .. 1500) {
+            many ~= create!LinkRole(id);
+            sess.save(many[$ - 1]);
+        }
+        auto u = create!LinkUser(9);
+        sess.save(u);
+        u.roles = many;
+        execute(sess, "CREATE TRIGGER no_links BEFORE INSERT ON link_role_link_users WHEN (SELECT COUNT(*) FROM link_role_link_users WHERE link_user_fk=9) >= 450 BEGIN SELECT RAISE(ABORT, 'no'); END");
+        assertThrown!Exception(sess.update(u));
+        undo(sess);
+        assert(stored(sess, 9).length == 450);
+        u.roles = (LinkRole[]).init;
+        sess.update(u);
+        assert(stored(sess, 9) == []);
+        sess.remove(u);
+        foreach (r; many)
+            sess.remove(r);
+    }
+    // another user with role 3
+    LinkUser otherUser(Session sess, long id) {
+        sess.save(create!LinkUser(id));
+        execute(sess, "INSERT INTO link_role_link_users (link_role_fk, link_user_fk) VALUES (3, " ~ to!string(id) ~ ")");
+        sess.clear();
+        return sess.get!LinkUser(id);
+    }
+    run((sess, u, roles) {
+        // the unloaded collection of another object: it's loaded and replaces the links
+        auto b = otherUser(sess, 2);
+        auto a = sess.get!LinkUser(1L);
+        a.roles = b.roles;
+        assert(!a.roles.loaded && !b.roles.loaded);
+        sess.update(a);
+        assert(stored(sess) == [3]);
+        assert(!b.roles.loaded);
+        sess.update(b);
+        assert(stored(sess, 2) == [3]);
+        sess.remove(b);
+    });
+    foreach (loaded; [true, false]) {
+        run((sess, u, roles) {
+            // with the key of another row: that row gets the links, loaded or not
+            auto b = otherUser(sess, 2);
+            auto a = sess.get!LinkUser(1L);
+            if (loaded)
+                a.roles.get();
+            a.id = 2;
+            sess.update(a);
+            assert(stored(sess, 2) == [1]);
+            assert(stored(sess) == [1]);
+            sess.remove(b);
+        });
+        run((sess, u, roles) {
+            // saved as a new row, which fails after the collection was loaded: update writes the links
+            if (loaded)
+                u.roles.get();
+            u.id = 5;
+            failInsert(sess, 1);
+            assertThrown!Exception(sess.save(u));
+            undo(sess);
+            assert(stored(sess, 5) == []);
+            sess.update(u);
+            assert(stored(sess, 5) == [1]);
+            sess.remove(u);
+        });
+    }
+    run((sess, u, roles) {
+        // saved again after the row was deleted elsewhere, which fails: update writes the links
+        u.roles.get();
+        execute(sess, "DELETE FROM link_user WHERE id=1");
+        unlink(sess, 1);
+        failInsert(sess, 1);
+        assertThrown!Exception(sess.save(u));
+        undo(sess);
+        sess.update(u);
+        assert(stored(sess) == [1]);
+    });
+    run((sess, u, roles) {
+        // two objects for one row: each has its own known links
+        u.roles.get();
+        auto copy = new LinkUser();
+        sess.load(copy, 1L);
+        copy.roles = (LinkRole[]).init;
+        u.roles.get(); // loaded again: the query for the copy reset it
+        sess.update(copy);
+        sess.update(u);
+        assert(stored(sess) == []);
+    });
+    run((sess, u, roles) {
+        // a copy of the unloaded collection, loaded after the original: the original keeps its own known links
+        auto a = otherUser(sess, 2);
+        auto b = sess.get!LinkUser(1L);
+        a.roles = b.roles;
+        assert(b.roles.get().length == 1);
+        link(sess, 2);
+        assert(a.roles.get().length == 2);
+        sess.update(b);
+        assert(stored(sess) == [1, 2]);
+        sess.update(a);
+        assert(stored(sess, 2) == [1, 2]);
+        sess.remove(a);
+    });
+}

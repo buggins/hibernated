@@ -155,6 +155,13 @@ abstract class Session
 	void persist(Object obj);
 
 	/// Update the persistent instance with the identifier of the given detached instance.
+	/// For `@ManyToMany` collections, the links added to and removed from the collection since this session last read
+	/// or wrote it are stored; links added elsewhere meanwhile stay, and a collection that isn't loaded is skipped.
+	/// For an object that this session neither loaded nor saved, or when a collection was assigned without loading it,
+	/// the stored links are replaced by those of the collection.
+	/// A link that was in the collection all the time isn't written again when it was deleted elsewhere, also through
+	/// the other side in this session: remove it from the collection, call `update`, then add it and `update` again.
+	/// The same goes for links undone behind the session's back, see `doWork`.
 	void update(Object object);
 
     /// remove object from DB (renamed from original Session.delete - it's keyword in D)
@@ -164,6 +171,9 @@ abstract class Session
 	Query createQuery(string queryString);
 
     /// Execute a discrete piece of work using the supplied connection.
+    /// The session doesn't see what `func` changes. After rolling back there, for example with `ROLLBACK TO SAVEPOINT`,
+    /// call `clear` and load the objects again: the session still takes the undone changes for stored ones, and `update`
+    /// doesn't write such `@ManyToMany` links again. `Transaction.rollback` clears the session itself.
     void doWork(void delegate(Connection) func);
 
     // Templates are implicifly final, thus, we need to write the type explicitly.
@@ -296,7 +306,7 @@ class TransactionImpl : Transaction {
             status = Status.INACTIVE;
             // the cache directly: nothing may throw here while a rollback error unwinds (LDC aborts on that)
             if (auto impl = cast(SessionImpl) session)
-                impl.cache = null;
+                impl.clearCache();
         }
         session.doWork((conn) {
             // not in a scope(exit): a second exception thrown while the first unwinds aborted LDC's unwinder
@@ -483,6 +493,92 @@ class SessionImpl : Session {
 
     EntityCache[string] cache;
 
+    /// The links in the join tables, as this session last read or wrote them, for each object's `@ManyToMany`
+    /// properties: `update` writes only the changes since (#190). There are none for objects from elsewhere and for
+    /// collections that aren't loaded. Dropped together with `cache`.
+    private KnownLinks[void*] knownLinks;
+
+    private static final class KnownLinks {
+        Object owner; // keeps the object alive: its address is the key
+        Links[string] properties; // by name
+    }
+
+    private static struct Links {
+        LazyCollectionLoader loader; // set when the session made the collection lazy; the links aren't known then
+        string ownerKey; // the keyText of the object's key: the links belong to that row
+        Variant[string] keys; // of the other objects, by keyText
+    }
+
+    private void setKnownLinks(const PropertyInfo p, Object obj, Links links) {
+        KnownLinks* known = cast(void*) obj in knownLinks;
+        if (known is null) {
+            auto added = new KnownLinks();
+            added.owner = obj;
+            knownLinks[cast(void*) obj] = added;
+            known = &added;
+        }
+        known.properties[p.propertyName] = links;
+    }
+
+    /// `obj`, whose key is `ownerId`, has the links to the objects with the keys `otherIds` in its property `p`.
+    package void setKnownLinks(const PropertyInfo p, Object obj, Variant ownerId, Variant[] otherIds) {
+        setKnownLinks(p, obj, Links(null, keyText(ownerId), keysByText(otherIds)));
+    }
+
+    private Links* getKnownLinks(const PropertyInfo p, Object obj) {
+        if (KnownLinks* known = cast(void*) obj in knownLinks)
+            return p.propertyName in known.properties;
+        return null;
+    }
+
+    private void forgetKnownLinks(const PropertyInfo p, Object obj) {
+        if (KnownLinks* known = cast(void*) obj in knownLinks)
+            known.properties.remove(p.propertyName);
+    }
+
+    /// Sets the lazy collection `p` of `obj`, whose key is `id`, to be loaded when it's used.
+    private void setLazyCollection(const PropertyInfo p, Object obj, Variant id) {
+        LazyCollectionLoader loader = new LazyCollectionLoader(accessor, p, id, obj);
+        p.setCollectionDelegateFunc(obj, &loader.load);
+        if (p.manyToMany)
+            setKnownLinks(p, obj, Links(loader, keyText(id)));
+    }
+
+    /// Whether the collection `p` of `obj` is still to be loaded as this session set it up, for the key `id`. It isn't
+    /// when it was assigned the unloaded collection of another object.
+    private bool isUntouched(const PropertyInfo p, Object obj, Variant id) {
+        if (p.loaderContextFunc is null)
+            return false;
+        Links* links = getKnownLinks(p, obj);
+        return links !is null && links.loader !is null && p.loaderContextFunc(obj) is cast(void*) links.loader
+            && links.ownerKey == keyText(id);
+    }
+
+    /// After all properties were copied from `from` to `to`, another object for the same row: `to`'s collections get
+    /// loaders and known links of their own.
+    private void copyKnownLinks(const EntityInfo info, Object to, Object from) {
+        if (to is from)
+            return;
+        Variant id = info.getKey(from);
+        foreach (p; info) {
+            if (!p.manyToMany)
+                continue;
+            Links* links = getKnownLinks(p, from);
+            if (isUntouched(p, from, id))
+                setLazyCollection(p, to, id);
+            else if (links !is null && links.loader is null)
+                setKnownLinks(p, to, Links(null, links.ownerKey, links.keys.dup));
+            else
+                forgetKnownLinks(p, to);
+        }
+    }
+
+    /// Drops the cached entities and what is known about their collections.
+    private void clearCache() nothrow {
+        cache = null;
+        knownLinks = null;
+    }
+
     private SessionAccessor _accessor;
     @property SessionAccessor accessor() {
         return _accessor;
@@ -573,7 +669,7 @@ class SessionImpl : Session {
     /// Evicts all entities from the session's cache: later loads read them from the database again.
     override void clear() {
         checkClosed();
-        cache = null;
+        clearCache();
     }
     ///Does this session contain any changes which must be synchronized with the database? In other words, would any DML operations be executed if we flushed this session?
     override bool isDirty() {
@@ -722,14 +818,12 @@ class SessionImpl : Session {
     }
 
     private void saveRelations(const PropertyInfo p, Object obj) {
-        Object[] relations = p.getCollectionFunc(obj);
         Variant thisId = p.entity.getKey(obj);
-        if (relations !is null && relations.length > 0) {
-            Variant[] otherIds;
-            foreach(r; relations)
-                otherIds ~= p.referencedEntity.getKey(r);
+        Variant[] otherIds = p.getCollectionIds(obj);
+        forgetKnownLinks(p, obj); // after reading the collection, which may load it; for an insert that fails
+        if (otherIds.length > 0)
             insertRelationRows(p, thisId, otherIds);
-        }
+        setKnownLinks(p, obj, thisId, otherIds);
     }
 
     // The keys of join-table rows are bound as parameters, not written into the SQL: the driver then writes them
@@ -737,7 +831,8 @@ class SessionImpl : Session {
     // Statements bind at most about 900 parameters: SQLite before 3.32 allows 999 per statement.
     private enum maxRelationParameters = 900;
 
-    private void insertRelationRows(const PropertyInfo p, Variant thisId, Variant[] otherIds) {
+    private void insertRelationRows(const PropertyInfo p, Variant thisId, Variant[] otherIds,
+            scope void delegate(Variant[]) written = null) {
         import std.range : chunks;
         foreach (chunk; otherIds.chunks(maxRelationParameters / 2)) {
             PreparedStatement stmt = prepareStatement(p.joinTable.getInsertSQL(dialect, chunk.length));
@@ -748,10 +843,13 @@ class SessionImpl : Session {
                 stmt.setVariant(index++, otherId);
             }
             stmt.executeUpdate();
+            if (written !is null)
+                written(chunk);
         }
     }
 
-    private void deleteRelationRows(const PropertyInfo p, Variant thisId, Variant[] otherIds) {
+    private void deleteRelationRows(const PropertyInfo p, Variant thisId, Variant[] otherIds,
+            scope void delegate(Variant[]) written = null) {
         import std.range : chunks;
         foreach (chunk; otherIds.chunks(maxRelationParameters - 1)) {
             PreparedStatement stmt = prepareStatement(p.joinTable.getDeleteSQL(dialect, chunk.length));
@@ -761,6 +859,8 @@ class SessionImpl : Session {
             foreach (otherId; chunk)
                 stmt.setVariant(index++, otherId);
             stmt.executeUpdate();
+            if (written !is null)
+                written(chunk);
         }
     }
 
@@ -793,36 +893,70 @@ class SessionImpl : Session {
         return res;
     }
 
+    /// Keys are compared by their text: the ones read back from the database may have another type than the entity's
+    /// key (an int for a long, a SQLite date as text).
+    private static Variant[string] keysByText(Variant[] keys) {
+        Variant[string] res;
+        foreach (key; keys)
+            res[keyText(key)] = key;
+        return res;
+    }
+
+    /// The keys in `from` that are not in `other`
+    private static Variant[] missingKeys(Variant[string] from, Variant[string] other) {
+        Variant[] res;
+        foreach (text, key; from)
+            if (text !in other)
+                res ~= key;
+        return res;
+    }
+
     private void updateRelations(const PropertyInfo p, Object obj) {
         Variant thisId = p.entity.getKey(obj);
-        Variant[] oldRelIds = readRelationIds(p, thisId);
-        Variant[] newRelIds = p.getCollectionIds(obj);
-        // Keys are compared by their text: the ones read back may have another type than the entity's key
-        // (an int for a long, a SQLite date as text).
-        Variant[string] oldmap;
-        foreach(v; oldRelIds)
-            oldmap[keyText(v)] = v;
-        Variant[string] newmap;
-        foreach(v; newRelIds)
-            newmap[keyText(v)] = v;
-        Variant[] keysToDelete;
-        Variant[] keysToAdd;
-        foreach(k, v; newmap)
-            if ((k in oldmap) is null)
-                keysToAdd ~= v;
-        foreach(k, v; oldmap)
-            if ((k in newmap) is null)
-                keysToDelete ~= v;
+        if (isUntouched(p, obj, thisId))
+            return; // not loaded, so not changed
+        Variant[string] newKeys = keysByText(p.getCollectionIds(obj)); // may load the collection
+        Links* known = getKnownLinks(p, obj);
+        if (known !is null && known.loader is null && known.ownerKey == keyText(thisId)) {
+            // Only what changed since the session read or wrote the links: others may have been added meanwhile,
+            // through the other side of the relation or by another session, and stay (#190).
+            Variant[] keysToDelete = missingKeys(known.keys, newKeys);
+            Variant[] keysToAdd = missingKeys(newKeys, known.keys);
+            if (keysToAdd.length > 0) { // they may have been added meanwhile, too
+                Variant[string] stored = keysByText(readRelationIds(p, thisId));
+                keysToAdd = missingKeys(keysByText(keysToAdd), stored);
+                // Unknown rows may be the same links with keys that read back in a form keyText doesn't match:
+                // delete those, or they'd be inserted twice. Usually there are none, and nothing to delete.
+                if (keysToAdd.length > 0 && missingKeys(stored, known.keys).length > 0)
+                    deleteRelationRows(p, thisId, keysToAdd);
+            }
+            // After each statement: when a later one fails, the next update writes what is missing then.
+            deleteRelationRows(p, thisId, keysToDelete, (Variant[] keys) {
+                foreach (key; keys)
+                    known.keys.remove(keyText(key));
+            });
+            insertRelationRows(p, thisId, keysToAdd, (Variant[] keys) {
+                foreach (key; keys)
+                    known.keys[keyText(key)] = key;
+            });
+            known.keys = newKeys;
+            return;
+        }
+        // An object from elsewhere, or a collection assigned without loading it: it replaces all links.
+        Variant[string] stored = keysByText(readRelationIds(p, thisId));
         // Delete first: if a key reads back in a form keyText doesn't match, its row is deleted and inserted again;
         // inserting first would insert it twice and then delete both, losing the relation on every update. The cost:
         // without a transaction (always on ClickHouse), a failing insert leaves the removed relations deleted.
-        if (keysToDelete.length > 0)
-            deleteRelationRows(p, thisId, keysToDelete);
-        if (keysToAdd.length > 0)
-            insertRelationRows(p, thisId, keysToAdd);
+        deleteRelationRows(p, thisId, missingKeys(stored, newKeys));
+        insertRelationRows(p, thisId, missingKeys(newKeys, stored));
+        if (peekFromCache(p.entity.name, thisId) is obj)
+            setKnownLinks(p, obj, thisId, newKeys.values);
+        else
+            forgetKnownLinks(p, obj);
     }
 
     private void deleteRelations(const PropertyInfo p, Object obj) {
+        forgetKnownLinks(p, obj);
         Variant thisId = p.entity.getKey(obj);
         // only when there are rows: a DELETE is a mutation on ClickHouse, much more expensive than the SELECT
         if (readRelationIds(p, thisId).length == 0)
@@ -1349,6 +1483,7 @@ class QueryImpl : Query
                 } else if (objectContainer !is null) {
                     //trace("copying all properties to existing container");
                     from.entity.copyAllProperties(objectContainer, row);
+                    sess.copyKnownLinks(from.entity, objectContainer, row);
                 }
             }
             relations[i] = row;
@@ -1405,8 +1540,7 @@ class QueryImpl : Query
                     if (pi.lazyLoad) {
                         // lazy load
                         trace("creating lazy loader for " ~ from.pathString ~ "." ~ pi.propertyName ~ " by FK " ~ id.toString);
-                        LazyCollectionLoader loader = new LazyCollectionLoader(sess.accessor, pi, id);
-                        pi.setCollectionDelegateFunc(relations[i], &loader.load);
+                        sess.setLazyCollection(pi, relations[i], id);
                     } else {
                         // delayed load
                         trace("Relation " ~ from.pathString ~ "." ~ pi.propertyName ~ " will be loaded later by FK " ~ id.toString);
@@ -1601,17 +1735,28 @@ class LazyCollectionLoader {
     const PropertyInfo pi;
     Variant fk;
     SessionAccessor sess;
-    this(SessionAccessor sess, const PropertyInfo pi, Variant fk) {
+    private Object owner;
+    /// `owner` is the object with the collection: the session remembers which links it loads for it.
+    this(SessionAccessor sess, const PropertyInfo pi, Variant fk, Object owner = null) {
         assert(!pi.oneToMany || (pi.referencedEntity !is null && pi.referencedProperty !is null), "LazyCollectionLoader: No referenced property specified for OneToMany foreign key column");
         trace("Created lazy loader for collection for references " ~ pi.entity.name ~ "." ~ pi.propertyName ~ " by id " ~ fk.toString);
         this.pi = pi;
         this.fk = fk;
         this.sess = sess;
+        this.owner = owner;
     }
     Object[] load() {
         trace("LazyObjectLoader.load()");
         trace("lazy loading of references " ~ pi.entity.name ~ "." ~ pi.propertyName ~ " by id " ~ fk.toString);
-        Object[] res = sess.get().loadReferencedObjects(pi.entity, pi.propertyName, fk);
+        SessionImpl session = sess.get();
+        Object[] res = session.loadReferencedObjects(pi.entity, pi.propertyName, fk);
+        // a copy of the collection in another object runs this loader too: by then the owner may know other links
+        if (pi.manyToMany && owner !is null && pi.loaderContextFunc(owner) is cast(void*) this) {
+            Variant[] keys;
+            foreach (obj; res)
+                keys ~= pi.referencedEntity.getKey(obj);
+            session.setKnownLinks(pi, owner, fk, keys);
+        }
         return res;
     }
 }
