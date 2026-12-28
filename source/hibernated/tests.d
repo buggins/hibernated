@@ -361,6 +361,19 @@ version(unittest) {
         @EmbeddedId NearLimitKey key;
     }
 
+    // nullable relations declared before the key they share a column with (#175)
+    @Entity
+    static class RelationFirstTest {
+        @ManyToOne @JoinColumn("code") KeyRelationTarget target;
+        @EmbeddedId TextKey key;
+    }
+
+    @Entity
+    static class RelationFirstNullableTest {
+        @ManyToOne @JoinColumn("b") @NotNull KeyRelationTarget target;
+        @EmbeddedId NullableKey key;
+    }
+
     @Embeddable
     static class BinaryKey {
         ubyte[] hash;
@@ -922,7 +935,8 @@ unittest {
     import std.algorithm : canFind, endsWith;
     EntityMetaData schema = new SchemaInfoImpl!(TextKey, TextKeyTest, BinaryKey, BinaryKeyTest, IdFieldsKey,
             IdFieldsKeyTest, IdFieldsPlainTest, NullableKey, NullableKeyTest, LongKey, LongKeyTest,
-            KeyRelationTarget, KeyRelationTest, NearLimitKey, NearLimitTest, OverLimitTest);
+            KeyRelationTarget, KeyRelationTest, NearLimitKey, NearLimitTest, OverLimitTest,
+            RelationFirstTest, RelationFirstNullableTest);
     DBInfo mysql = new DBInfo(new MySQLDialect(), schema);
     assert(mysql["text_key_test"].getCreateTableSQL() == "CREATE TABLE text_key_test (name VARCHAR(255) NOT NULL, "
             ~ "code VARCHAR(255) NOT NULL, `order` INT NOT NULL, PRIMARY KEY (code, `order`))");
@@ -932,6 +946,11 @@ unittest {
     assert(!mysql["long_key_test"].getCreateTableSQL().canFind("PRIMARY KEY"));
     assert(mysql["near_limit_test"].getCreateTableSQL().canFind("PRIMARY KEY (a, b, c, d)"));
     assert(!mysql["over_limit_test"].getCreateTableSQL().canFind("PRIMARY KEY"), mysql["over_limit_test"].getCreateTableSQL());
+    // the key decides whether a shared column is nullable, whatever the order (#175)
+    assert(mysql["relation_first_test"].getCreateTableSQL() == "CREATE TABLE relation_first_test ("
+            ~ "code VARCHAR(255) NOT NULL, `order` INT NOT NULL, PRIMARY KEY (code, `order`))");
+    assert(mysql["relation_first_nullable_test"].getCreateTableSQL() == "CREATE TABLE relation_first_nullable_test ("
+            ~ "b VARCHAR(255) NULL, a BIGINT NOT NULL)");
     // the primary key serves as the index of the relation on its first column: no index of its own to drop
     auto drops = mysql["key_relation_test"].getDropIndexSQL();
     assert(drops.length == 3 && !drops.canFind("DROP INDEX key_relation_test_code_index ON key_relation_test")

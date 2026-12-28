@@ -4101,8 +4101,12 @@ class TableInfo {
             } else if (pi.simple || (pi.columnName !is null)) {
                 ColumnInfo col = new ColumnInfo(this, pi, columnPrefix);
                 addColumn(col);
-                if (inKey)
+                if (inKey) {
                     embeddedKeyColumns ~= col.columnName;
+                    // A relation declared before the key may have defined the column. The key's value is what gets
+                    // stored, so the key decides whether it is nullable (#175).
+                    columnNameMap[col.columnName].setNullability(pi);
+                }
                 if (pi.simple && pi.uniqueIndex !is null) //pi.unique)
                     addUniqueColumnIndex(pi);
             } else if (pi.manyToMany) {
@@ -4164,14 +4168,14 @@ class TableInfo {
         }
     }
     /// Whether the table gets a PRIMARY KEY clause with the columns of its `@EmbeddedId`. Not when one is nullable:
-    /// MySQL and PostgreSQL refuse it. The column may come from another property, e.g. a `@ManyToOne`.
+    /// MySQL and PostgreSQL refuse it.
     private bool hasEmbeddedPrimaryKey() {
         if (embeddedKeyColumns.length == 0)
             return false;
         const(PropertyInfo)[] typeProperties;
         foreach (name; embeddedKeyColumns) {
             const property = columnNameMap[name].property;
-            if (property.nullable)
+            if (columnNameMap[name].nullable)
                 return false;
             // a relation's column has the type of the related entity's key
             typeProperties ~= property.manyToOne || property.oneToOne ? property.referencedEntity.getKeyProperty() : property;
@@ -4240,6 +4244,7 @@ class ColumnInfo {
     const PropertyInfo property;
     string columnName;
     string columnDefinition;
+    bool nullable;
     this(TableInfo table, string columnName, const EntityInfo referencedEntity) {
         this.table = table;
         this.property = null;
@@ -4252,6 +4257,7 @@ class ColumnInfo {
         this.property = property;
         this.columnName = columnPrefix == "" ? property.columnName : columnPrefix ~ "_" ~ property.columnName;
         assert(columnName !is null);
+        this.nullable = property.nullable;
         if (property.manyToOne || property.oneToOne) {
             assert(property.columnName !is null);
             assert(property.referencedEntity !is null);
@@ -4259,6 +4265,16 @@ class ColumnInfo {
         } else {
             this.columnDefinition = table.schema.dialect.quoteIfNeeded(this.columnName) ~ " " ~ table.schema.dialect.getColumnTypeDefinition(property);
         }
+    }
+
+    /// Makes a relation's column nullable or not like `keyPart`, the key property that shares it; the type stays
+    /// that of the related entity's key.
+    private void setNullability(const PropertyInfo keyPart) {
+        if (!(property.manyToOne || property.oneToOne) || nullable == keyPart.nullable)
+            return;
+        nullable = keyPart.nullable;
+        columnDefinition = table.schema.dialect.quoteIfNeeded(columnName) ~ " "
+                ~ table.schema.dialect.getColumnTypeDefinition(keyPart, property.referencedEntity.getKeyProperty());
     }
 }
 

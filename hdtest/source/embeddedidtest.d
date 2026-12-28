@@ -70,10 +70,10 @@ class ParcelId {
 
 @Entity
 class Parcel {
-    // before the key: it defines the column depot_no, with a foreign key
+    // before the key: it defines the column depot_no, with a foreign key. Relations are nullable, but the key
+    // decides for a shared column (#175)
     @ManyToOne
     @JoinColumn("depot_no")
-    @NotNull
     Depot depot;
     @EmbeddedId
     ParcelId parcelId;
