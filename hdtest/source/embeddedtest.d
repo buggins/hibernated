@@ -46,10 +46,25 @@ class Depot {
     Address id;
 }
 
+// A key with a column prefix (#173)
+@Embeddable
+class ShelfId {
+    long aisle;
+    long level;
+}
+
+@Entity
+class Shelf {
+    @EmbeddedId
+    @Embedded("shelf")
+    ShelfId id;
+    string label;
+}
+
 class EmbeddedTest : HibernateTest {
     override
     EntityMetaData buildSchema() {
-        return new SchemaInfoImpl!(Customer, Address, Warehouse, Depot);
+        return new SchemaInfoImpl!(Customer, Address, Warehouse, Depot, Shelf, ShelfId);
     }
 
     @Test("embedded.named-id-is-no-key")
@@ -237,5 +252,35 @@ class EmbeddedTest : HibernateTest {
         sess.remove(loaded);
         sess.clear();
         assert(sess.get!Warehouse(7L) is null);
+    }
+
+    @Test("embedded.key-with-prefix")
+    void keyWithPrefixTest() {
+        Session sess = sessionFactory.openSession();
+        scope(exit) sess.close();
+
+        foreach (long aisle; 1 .. 3) {
+            Shelf s = new Shelf();
+            s.id = new ShelfId();
+            s.id.aisle = aisle;
+            s.id.level = 4;
+            s.label = "new";
+            sess.save(s);
+        }
+        sess.clear();
+        ShelfId k = new ShelfId();
+        k.aisle = 1;
+        k.level = 4;
+        Shelf s = sess.get!Shelf(k);
+        s.label = "changed";
+        sess.update(s);
+        s.label = "";
+        sess.refresh(s);
+        assert(s.label == "changed", s.label);
+        sess.remove(s);
+        sess.clear();
+        assert(sess.get!Shelf(k) is null);
+        k.aisle = 2;
+        assert(sess.get!Shelf(k).label == "new"); // the other row is untouched
     }
 }

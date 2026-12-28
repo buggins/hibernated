@@ -213,6 +213,11 @@ public:
     immutable IsLoadedFunc isLoadedFunc;
     immutable GeneratorFunc generatorFunc;
 
+    /// For an embedded property: the column of `part`, a property of the embedded class, with the column prefix.
+    package string embeddedColumnName(const PropertyInfo part) const {
+        return columnName == "" ? part.columnName : columnName ~ "_" ~ part.columnName;
+    }
+
     @property bool simple() const { return relation == RelationType.None; };
     @property bool embedded() const { return relation == RelationType.Embedded; };
     @property bool oneToOne() const { return relation == RelationType.OneToOne; };
@@ -3516,9 +3521,8 @@ abstract class SchemaInfo : EntityMetaData {
         auto key = ei.getKeyProperty();
         if (key is null || !key.embedded)
             return false;
-        string prefix = key.columnName == "" ? "" : key.columnName ~ "_";
         foreach (kpi; key.referencedEntity)
-            if (prefix ~ kpi.columnName == columnName)
+            if (key.embeddedColumnName(kpi) == columnName)
                 return true;
         return false;
     }
@@ -3755,7 +3759,7 @@ abstract class SchemaInfo : EntityMetaData {
                 } else {
                     query ~= " AND ";
                 }
-                query ~= dialect.quoteIfNeeded(propertyInfo.columnName) ~ "= ?";
+                query ~= dialect.quoteIfNeeded(ei.getKeyProperty().embeddedColumnName(propertyInfo)) ~ "= ?";
             }
         }
         // Otherwise, match the single column of the primary key.
@@ -3793,7 +3797,7 @@ abstract class SchemaInfo : EntityMetaData {
                 } else {
                     query ~= " AND ";
                 }
-                query ~= dialect.quoteIfNeeded(propertyInfo.columnName) ~ "=?";
+                query ~= dialect.quoteIfNeeded(ei.getKeyProperty().embeddedColumnName(propertyInfo)) ~ "=?";
             }
         } else {
             query ~= dialect.quoteIfNeeded(ei.getKeyProperty().columnName) ~ "=?";
