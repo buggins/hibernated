@@ -88,6 +88,11 @@ class ClickHouseDialect : Dialect {
             ~ " SETTINGS allow_nullable_key = 1";
     }
 
+    /// The columns of an `@EmbeddedId` are the sorting key, see `getCreateTableSuffix`; they may be nullable.
+    override bool embeddedIdPrimaryKey(const PropertyInfo[] keyProperties) {
+        return false;
+    }
+
     /// Without `join_use_nulls`, a `LEFT JOIN` without a match gives the column types' defaults (0, '')
     /// instead of NULL, which would look like a related entity.
     override string getQuerySuffix() {
