@@ -17,6 +17,7 @@ import transactiontest : TransactionTest;
 import generatedtest : GeneratedTest;
 import temporaltest : TemporalTest;
 import relationkeytest : RelationKeyTest;
+import relationcycletest : RelationCycleTest;
 import cancelquerytest : CancelQueryTest;
 import tableexiststest : TableExistsTest;
 
@@ -79,6 +80,11 @@ int main(string[] args) {
   RelationKeyTest test7 = new RelationKeyTest();
   test7.setConnectionParams(par);
   runTests(test7);
+
+  // Relations that lead back to the same object (#196, #197)
+  RelationCycleTest test10 = new RelationCycleTest();
+  test10.setConnectionParams(par);
+  runTests(test10);
 
   // Session.cancelQuery() from another thread (#139)
   CancelQueryTest test8 = new CancelQueryTest();

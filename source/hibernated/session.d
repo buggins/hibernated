@@ -1810,7 +1810,7 @@ class QueryImpl : Query
             FromClauseItem f = query.from[i];
             if (f.base == from && f.baseProperty == prop)
                 return f;
-            if (f.entity == prop.referencedEntity && from.base == f)
+            if (from.base == f && QueryParser.isBackReferenceProperty(from, prop))
                 return f;
         }
         return null;
@@ -1887,12 +1887,15 @@ class QueryImpl : Query
                                     }
                                 }
                             }
-                        } else {
-                            // TODO:
-                            assert(false, "relation " ~ pi.propertyName ~ " has no column name. To be implemented.");
+                        } else if (firstReturn) {
+                            // the other side has the column
+                            trace("relation " ~ pi.propertyName ~ " will be loaded later by the reference back");
+                            loadMap.add(pi, ei.getKey(relations[i]), relations[i]);
                         }
                     }
                 } else if (pi.oneToMany || pi.manyToMany) {
+                    if (pi.oneToMany && !firstReturn)
+                        continue; // already scheduled: its members may lead back to this object, again and again
                     Variant id = ei.getKey(relations[i]);
                     if (pi.manyToMany) {
                         const bool isNew = sess.isNew(relations[i]);
@@ -2028,7 +2031,8 @@ class QueryImpl : Query
                 continue;
             //trace("delayedLoadRelations " ~ pi.entity.name ~ "." ~ pi.propertyName);
             string keys = map.createCommaSeparatedKeyList();
-            if (pi.oneToOne || pi.manyToOne) {
+            const bool inverse = pi.oneToOne && pi.columnName is null; // the other side has the column
+            if ((pi.oneToOne || pi.manyToOne) && !inverse) {
                 if (pi.columnName !is null) {
                     Variant[] unknownKeys;
                     Object[] list = sess.lookupCache(pi.referencedEntity.name, map.keys, unknownKeys);
@@ -2073,7 +2077,7 @@ class QueryImpl : Query
                 } else {
                     assert(false, "Delayed loader for non-join column is not yet implemented for OneToOne and ManyToOne");
                 }
-            } else if (pi.oneToMany) {
+            } else if (pi.oneToMany || inverse) {
                 // The referenced property has a column referring back to this entity.
                 string hql = "FROM " ~ pi.referencedEntity.name ~ " WHERE " ~ pi.referencedPropertyName ~ "." ~ pi.entity.keyProperty.propertyName ~ " IN (" ~ keys ~ ")";
                 trace("delayedLoadRelations: loading " ~ pi.propertyName ~ " HQL: " ~ hql);
@@ -2087,7 +2091,7 @@ class QueryImpl : Query
                 // group by referenced PK
                 foreach(rel; list) {
                     trace("delayedLoadRelations oneToMany/manyToMany: reading reference from " ~ pi.referencedEntity.name ~ "." ~ pi.referencedProperty.propertyName ~ " joinColumn=" ~ pi.referencedProperty.columnName);
-                    assert(pi.referencedProperty.manyToOne, "property referenced from OneToMany should be ManyToOne");
+                    assert(inverse || pi.referencedProperty.manyToOne, "property referenced from OneToMany should be ManyToOne");
                     assert(pi.referencedProperty.getObjectFunc !is null);
                     assert(rel !is null);
                     //trace("delayedLoadRelations oneToMany: reading object " ~ rel.classinfo.toString);
@@ -2124,6 +2128,10 @@ class QueryImpl : Query
                     auto objectsToUpdate = map[key].list;
                     foreach(obj; objectsToUpdate) {
                         Object[] members = collections[key];
+                        if (inverse) {
+                            sess.setReference(pi, obj, members.length > 0 ? members[0] : null);
+                            continue;
+                        }
                         if (members.length == 0) // nothing is stored
                             members = sess.unsavedMembers(pi, obj);
                         sess.undoOnFailure(pi, obj);
