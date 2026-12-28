@@ -33,7 +33,7 @@ jobs:
           - ldc-1.28.1 # eq to dmd v2.098.1 (exclude on Windows)
           - ldc-1.27.1 # eq to dmd v2.097.2 (exclude on Windows)
         include:
-          - { os: macos-15-intel, compiler: dmd-latest } ## dmd needs an Intel runner (macos-13 is retired)
+          ## Apple silicon: LDC only, dmd only targets x86_64 on macOS
           - { os: macos-latest, compiler: ldc-latest }
           ## ubuntu-latest (Ubuntu 26.04) has libxml2.so.16 only: the binaries of LDC 1.40 and older
           ## need libxml2.so.2 and don't start there, so they run on ubuntu-22.04 (the oldest image
@@ -98,10 +98,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ ubuntu-latest, windows-latest, macos-15-intel ]
+        os: [ ubuntu-latest, windows-latest ]
         compiler:
           - dmd-latest
           - ldc-latest
+        include:
+          ## Apple silicon: LDC only, as above
+          - { os: macos-latest, compiler: ldc-latest }
     steps:
       - uses: actions/checkout@v4
 

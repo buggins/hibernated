@@ -8,7 +8,7 @@ Guidance for AI coding agents working on **hibernated**, an ORM for D modelled o
 - **Repo:** `git@github.com:buggins/hibernated.git`, default branch **`master`**. The author is Vadim Lopatin (GitHub `buggins`).
 - **License:** BSL-1.0 (Boost).
 - **Registry:** https://code.dlang.org/packages/hibernated. The registry picks up a `vX.Y.Z` tag automatically; check that a new release appears.
-- **Status:** 0.10.0 prepared on 2026-12-28: correctness fixes, some mappings and HQL conditions now rejected (#111, #112, #114, #130, #134, #158, #160, #163, #164, #169, #170, #172–#175, #181); `@EmbeddedId` tables get a `PRIMARY KEY`. 0.9.0 released on 2026-12-05: ddbc `~>0.17.0` (#149). 0.8.2 released on 2026-11-29 (`Error`s pass through, #147); 0.8.1 on 2026-11-28 (`Query.setTimeout`, #141); 0.8.0 added `Session.cancelQuery()` (#139) on ddbc 0.16.
+- **Status:** 0.10.0 released on 2026-12-28: correctness fixes, some mappings and HQL conditions now rejected (#111, #112, #114, #130, #134, #158, #160, #163, #164, #169, #170, #172–#175, #181); `@EmbeddedId` tables get a `PRIMARY KEY`. 0.9.0 released on 2026-12-05: ddbc `~>0.17.0` (#149). 0.8.2 released on 2026-11-29 (`Error`s pass through, #147); 0.8.1 on 2026-11-28 (`Query.setTimeout`, #141); 0.8.0 added `Session.cancelQuery()` (#139) on ddbc 0.16.
 - **Releases:** there are no version constants and no CHANGELOG. A release is a `vX.Y.Z` tag on a merge commit of `master` plus a GitHub release with the notes. A release PR ("Closes #N") is needed only when something changes in the repository, such as the ddbc constraint in `dub.json`. Tag and publish only when the user asks.
 - **`PLAN.md` (local and optional):** if present, it is a local, untracked file. Never `git add` it.
 
@@ -74,7 +74,7 @@ cd hdtest && dub build --config=PGSQL && ./bin/hdtest --host=127.0.0.1 --port=54
 - Work goes through GitHub issues and pull requests: each fix or feature has an issue, a branch, and a PR that says `Closes #N`. The author merges; never push to `master`.
 - Commit only when the user asks. **Before committing, run `/code-review`** on the changes and list its findings with your verdict and proposed action for each; ask which to apply.
 - Every public symbol gets a Ddoc comment. Keep changes in the existing style of the file (tabs and spaces are mixed in older code); dfmt is not used here.
-- The CI (`.github/workflows/dub.yml`): the SQLite build with DMD and LDC down to 2.097 on Linux and Windows (on Windows from DMD 2.099 / LDC 1.29), and with the latest compilers on macOS; the unit tests and the example1 build on Linux only; example1 runs with dmd-latest and ldc-latest on Linux, Windows and Intel macOS (no LDC on Windows); hdtest on Linux. Old LDCs (1.27–1.33) run on `ubuntu-22.04`, since `ubuntu-latest` (26.04) lacks `libxml2.so.2`.
+- The CI (`.github/workflows/dub.yml`): the SQLite build with DMD and LDC down to 2.097 on Linux and Windows (on Windows from DMD 2.099 / LDC 1.29), and with ldc-latest on macOS (Apple silicon; no DMD there); the unit tests and the example1 build on Linux only; example1 runs with dmd-latest and ldc-latest on Linux, dmd-latest on Windows and ldc-latest on macOS; hdtest on Linux. Old LDCs (1.27–1.33) run on `ubuntu-22.04`, since `ubuntu-latest` (26.04) lacks `libxml2.so.2`.
 
 ## D idioms and review lessons
 
