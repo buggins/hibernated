@@ -640,6 +640,13 @@ unittest {
     unset.score = 1;
     sess.save(unset);
     assert(unset.rate == 1.5 && unset.factor == 2.5f && unset.extra.get == 3.5);
+    auto zero = new GeneratedFloatTest();
+    zero.id = 3;
+    zero.score = 1;
+    zero.rate = 0;
+    zero.factor = 0;
+    sess.save(zero);
+    assert(zero.rate == 1.5 && zero.factor == 2.5f);
     auto given = new GeneratedFloatTest();
     given.id = 2;
     given.score = 1;
