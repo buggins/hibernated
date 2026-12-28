@@ -501,6 +501,7 @@ class SessionImpl : Session {
     private static final class KnownLinks {
         Object owner; // keeps the object alive: its address is the key
         Links[string] properties; // by name
+        Reference[string] references; // `@ManyToOne` and `@OneToOne` properties by name
     }
 
     private static struct Links {
@@ -510,15 +511,25 @@ class SessionImpl : Session {
         bool pending; // an array that a query is to load; stays set when that fails, the links aren't known then
     }
 
+    /// A `@ManyToOne` or `@OneToOne` property as this session last read or wrote it: queries set it only if it is
+    /// still the same, otherwise they'd undo a change that isn't saved yet (#184).
+    private static struct Reference {
+        Variant id; // the foreign key; no value for null
+        string key; // its keyText, null for null
+        const(void)* loader; // the LazyObjectLoader the session gave it
+    }
+
+    private KnownLinks addKnownLinks(Object obj) {
+        if (KnownLinks* known = cast(void*) obj in knownLinks)
+            return *known;
+        auto added = new KnownLinks();
+        added.owner = obj;
+        knownLinks[cast(void*) obj] = added;
+        return added;
+    }
+
     private void setKnownLinks(const PropertyInfo p, Object obj, Links links) {
-        KnownLinks* known = cast(void*) obj in knownLinks;
-        if (known is null) {
-            auto added = new KnownLinks();
-            added.owner = obj;
-            knownLinks[cast(void*) obj] = added;
-            known = &added;
-        }
-        known.properties[p.propertyName] = links;
+        addKnownLinks(obj).properties[p.propertyName] = links;
     }
 
     /// `obj`, whose key is `ownerId`, has the links to the objects with the keys `otherIds` in its property `p`.
@@ -537,8 +548,133 @@ class SessionImpl : Session {
             known.properties.remove(p.propertyName);
     }
 
+    /// Whether the collection `p` of `obj`, whose key is `id`, is as this session last read or wrote it. A query then
+    /// reads it again; otherwise it has changes that `update` is to save (#184).
+    package bool isUnchanged(const PropertyInfo p, Object obj, Variant id) {
+        Links* links = getKnownLinks(p, obj);
+        if (links is null || links.ownerKey != keyText(id))
+            return false;
+        if (links.loader !is null)
+            return isUntouched(p, obj, id);
+        if (p.isLoadedFunc !is null && !p.isLoadedFunc(obj))
+            return false; // the unloaded collection of another object
+        foreach (element; p.getCollectionFunc(obj))
+            if (element is null)
+                return false; // still to be filled in
+        return hasLinks(*links, p.getCollectionIds(obj));
+    }
+
+    private static bool hasLinks(ref Links links, Variant[] ids) {
+        Variant[string] keys = keysByText(ids);
+        return keys.length == links.keys.length && missingKeys(keys, links.keys).length == 0;
+    }
+
+    /// Whether the session keeps track of the `@ManyToOne` or `@OneToOne` property `p`: not without a column of its
+    /// own, which `update` would write.
+    private static bool isTracked(const PropertyInfo p) {
+        return p.columnName !is null && !SchemaInfo.isEmbeddedKeyColumn(p.entity, p.columnName);
+    }
+
+    private Reference* getKnownReference(const PropertyInfo p, Object obj) {
+        if (KnownLinks* known = cast(void*) obj in knownLinks)
+            return p.propertyName in known.references;
+        return null;
+    }
+
+    /// `obj` refers to `value` in the database, too.
+    private void setKnownReference(const PropertyInfo p, Object obj, Object value) {
+        if (!isTracked(p))
+            return;
+        Reference known;
+        if (value !is null) {
+            known.id = p.referencedEntity.getKey(value);
+            known.key = referenceKey(known.id);
+        }
+        addKnownLinks(obj).references[p.propertyName] = known;
+    }
+
+    /// After `obj` was written: its references are the stored ones.
+    private void setKnownReferences(const EntityInfo info, Object obj) {
+        foreach (p; info)
+            if ((p.oneToOne || p.manyToOne) && isTracked(p))
+                setKnownReference(p, obj, p.getObjectFunc(obj)); // loaded: its key was written
+    }
+
+    /// Whether the reference `p` of `obj` has a change that `update` is to save.
+    package bool isChanged(const PropertyInfo p, Object obj) {
+        Reference* known = getKnownReference(p, obj);
+        if (known is null)
+            return false;
+        if (p.loaderContextFunc !is null) {
+            if (const context = p.loaderContextFunc(obj))
+                return context !is known.loader; // the unloaded reference of another object
+        }
+        Object value = p.getObjectFunc(obj);
+        if (value is null || known.key is null)
+            return value !is null || known.key !is null; // not by comparing the keys: "" == null
+        return keyText(p.referencedEntity.getKey(value)) != known.key;
+    }
+
+    /// The objects in the `@OneToMany` array `p` of `owner` that aren't stored as its members yet: new ones, and those
+    /// with an unsaved change that makes them refer to `owner`.
+    package Object[] unsavedMembers(const PropertyInfo p, Object owner) {
+        Object[] res;
+        const reference = p.referencedProperty;
+        foreach (obj; p.getCollectionFunc(owner)) {
+            if (obj is null)
+                continue;
+            bool isNewMember;
+            if (isTracked(reference))
+                isNewMember = getKnownReference(reference, obj) is null;
+            else // part of the key, so it can't change
+                isNewMember = !p.referencedEntity.isKeySet(obj) || peekFromCache(p.referencedEntity.name, p.referencedEntity.getKey(obj)) !is obj;
+            if (isNewMember || (isChanged(reference, obj) && reference.getObjectFunc(obj) is owner))
+                res ~= obj;
+        }
+        return res;
+    }
+
+    /// A query sets the reference `p` of `obj`.
+    package void setReference(const PropertyInfo p, Object obj, Object value) {
+        const bool loaded = p.isLoadedFunc is null || p.isLoadedFunc(obj);
+        if (!loaded || p.getObjectFunc(obj) !is value) {
+            undoOnFailure(p, obj);
+            p.setObjectFunc(obj, value);
+        }
+        setKnownReference(p, obj, value);
+    }
+
+    /// A query sets the lazy reference `p` of `obj` to the object with the key `id`, loaded when it's used.
+    package void setLazyReference(const PropertyInfo p, Object obj, Variant id) {
+        if (Reference* known = getKnownReference(p, obj)) {
+            if (known.loader !is null && p.loaderContextFunc(obj) is known.loader && keyText(known.id) == keyText(id))
+                return; // the same, and maybe being loaded right now, by the query that came here
+        }
+        undoOnFailure(p, obj);
+        LazyObjectLoader loader = new LazyObjectLoader(accessor, p, id, obj);
+        p.setObjectDelegateFunc(obj, &loader.load);
+        if (isTracked(p))
+            addKnownLinks(obj).references[p.propertyName] = Reference(id, referenceKey(id), cast(void*) loader);
+    }
+
+    /// The lazy reference `p` of `obj` was loaded: its key may be written differently than the foreign key where the
+    /// database ignores case.
+    package void lazyReferenceLoaded(const PropertyInfo p, Object obj, Object value) {
+        Reference* known = getKnownReference(p, obj);
+        if (known !is null && known.loader is p.loaderContextFunc(obj))
+            known.key = referenceKey(p.referencedEntity.getKey(value));
+    }
+
+    /// `keyText` that isn't null, which means no reference, for an empty string
+    private static string referenceKey(Variant id) {
+        const text = keyText(id);
+        return text is null ? "" : text;
+    }
+
     /// Sets the lazy collection `p` of `obj`, whose key is `id`, to be loaded when it's used.
     private void setLazyCollection(const PropertyInfo p, Object obj, Variant id) {
+        if (isUntouched(p, obj, id))
+            return; // and maybe being loaded right now, by the query that came here
         LazyCollectionLoader loader = new LazyCollectionLoader(accessor, p, id, obj);
         p.setCollectionDelegateFunc(obj, &loader.load);
         if (p.manyToMany)
@@ -588,6 +724,17 @@ class SessionImpl : Session {
     private int loadDepth; // the number of queries that are loading, one inside the other
     private PropertyLoadMap arraysToLoad; // the `@ManyToMany` arrays of the objects read so far
     private LoadedObject[] loadedObjects; // the ones added to the cache
+    private bool[void*] newObjects; // the same, by address
+    private bool[void*] returnedObjects; // the ones a query returned so far, new or not
+    private Variant[const PropertyInfo][void*] storedReferences; // foreign keys that the property doesn't show (yet)
+    private WaitingReference[][string] referencesLoading; // by the class and key that a query is loading, see startReference
+    private void delegate()[] undoSteps; // for what was set in the other objects
+
+    /// A reference to an object that an outer query is loading
+    package static struct WaitingReference {
+        const(PropertyInfo) property;
+        Object obj;
+    }
 
     private static struct LoadedObject {
         string entityName;
@@ -601,7 +748,6 @@ class SessionImpl : Session {
         if (loadDepth++ > 0)
             return false;
         arraysToLoad = new PropertyLoadMap();
-        loadedObjects = null;
         return true;
     }
 
@@ -609,28 +755,160 @@ class SessionImpl : Session {
         if (--loadDepth == 0) {
             arraysToLoad = null;
             loadedObjects = null;
+            newObjects = null;
+            returnedObjects = null;
+            storedReferences = null;
+            referencesLoading = null;
+            undoSteps = null;
         }
     }
 
-    /// The outermost query failed: later queries must not find objects in the cache whose relations are missing.
-    package void forgetLoadedObjects() {
+    /// The outermost query failed: later queries must not find objects in the cache whose relations are missing, nor
+    /// objects that refer to those. `reachable`: the caller has an object that the query was to load, and with it maybe
+    /// others; what is known about their links stays, or `update` would delete the links of a collection that wasn't
+    /// loaded.
+    package void forgetLoadedObjects(bool reachable) {
+        auto steps = undoSteps;
+        foreach_reverse (step; steps)
+            step();
         foreach (loaded; loadedObjects) {
             EntityCache entities = getCache(loaded.entityName);
             if (entities.peek(normalize(loaded.key)) is loaded.obj)
                 entities.items.remove(normalize(loaded.key));
+            if (!reachable)
+                knownLinks.remove(cast(void*) loaded.obj);
         }
+    }
+
+    /// Whether the current load read `obj` from the database; the others were in the cache before.
+    package bool isNew(Object obj) {
+        return (cast(void*) obj in newObjects) !is null;
+    }
+
+    /// Whether the current load comes across `obj` for the first time, as a query may return an object many times.
+    package bool isFirstReturn(Object obj) {
+        if (cast(void*) obj in returnedObjects)
+            return false;
+        returnedObjects[cast(void*) obj] = true;
+        return true;
+    }
+
+    private static string loadingName(const PropertyInfo p, Variant key) {
+        return p.referencedEntity.name ~ ":" ~ keyText(key);
+    }
+
+    /// Before a query loads the object with the key `key` for the reference `p` of `objects`. Returns false if an outer
+    /// query is loading it: that one sets the references. Without this, a foreign key that is spelled differently than
+    /// the key, where the database ignores case, would be loaded again and again: it isn't found in the cache.
+    package bool startReference(const PropertyInfo p, Variant key, Object[] objects) {
+        const name = loadingName(p, key);
+        if (auto waiting = name in referencesLoading) {
+            foreach (obj; objects)
+                *waiting ~= WaitingReference(p, obj);
+            return false;
+        }
+        referencesLoading[name] = null;
+        return true;
+    }
+
+    /// The object with the key `key` was loaded, `null` if there is none: sets the references that waited for it.
+    package void finishReference(const PropertyInfo p, Variant key, Object value) {
+        const name = loadingName(p, key);
+        auto waiting = referencesLoading[name];
+        referencesLoading.remove(name);
+        foreach (ref reference; waiting)
+            setReference(reference.property, reference.obj, value);
+    }
+
+    /// The row of `obj` has the foreign key `id` for the reference `p`, which keeps an unsaved change or is set later.
+    package void setStoredReference(const PropertyInfo p, Object obj, Variant id) {
+        storedReferences.require(cast(void*) obj)[p] = id;
+    }
+
+    /// The key that `obj` refers to in the database by its property `p`, as this load read it; no value for null
+    package Variant getStoredReference(const PropertyInfo p, Object obj) {
+        if (auto kept = cast(void*) obj in storedReferences)
+            if (Variant* id = p in *kept)
+                return *id;
+        if (p.loaderContextFunc !is null) {
+            // not loaded: loading it here would load the collections of its object, which may hold `obj`, and so on
+            const context = p.loaderContextFunc(obj);
+            Reference* known = getKnownReference(p, obj);
+            if (context !is null && known !is null && context is known.loader)
+                return known.id;
+        }
+        Object value = p.getObjectFunc(obj);
+        return value is null ? Variant.init : p.referencedEntity.getKey(value);
+    }
+
+    /// Before the current load sets the relation `p` of `obj`: if it fails, objects known before get the old value back.
+    package void undoOnFailure(const PropertyInfo p, Object obj) {
+        if (loadDepth == 0 || isNew(obj))
+            return;
+        const bool loaded = p.isLoadedFunc is null || p.isLoadedFunc(obj);
+        if (p.oneToMany || p.manyToMany) {
+            if (!loaded)
+                return; // gets a new loader, which is as good
+            Object[] old = p.getCollectionFunc(obj);
+            Links* links = getKnownLinks(p, obj);
+            const bool known = links !is null;
+            Links oldLinks = known ? *links : Links.init;
+            undoSteps ~= {
+                p.setCollectionFunc(obj, old);
+                if (known)
+                    setKnownLinks(p, obj, oldLinks);
+            };
+            return;
+        }
+        Reference* reference = getKnownReference(p, obj);
+        const bool known = reference !is null;
+        Reference oldReference = known ? *reference : Reference.init;
+        if (loaded) {
+            Object old = p.getObjectFunc(obj);
+            undoSteps ~= {
+                p.setObjectFunc(obj, old);
+                if (known)
+                    addKnownLinks(obj).references[p.propertyName] = oldReference;
+            };
+        } else if (known && p.loaderContextFunc(obj) is oldReference.loader) {
+            undoSteps ~= { setLazyReference(p, obj, oldReference.id); };
+        }
+    }
+
+    /// A query returned `obj`, which was in the cache before: reads the `@ManyToMany` array `p` again.
+    package void addArrayToLoad(const PropertyInfo p, Variant id, Object obj) {
+        arraysToLoad.add(p, id, obj);
+    }
+
+    /// Sets the `@ManyToMany` array `p` of `owner`, whose links are the ones to `objects`.
+    package void setLoadedArray(const PropertyInfo p, Object owner, Object[] objects) {
+        Variant[] keys;
+        foreach (obj; objects)
+            keys ~= p.referencedEntity.getKey(obj);
+        if (!isNew(owner)) {
+            Links* links = getKnownLinks(p, owner);
+            if (links !is null && !links.pending && hasLinks(*links, keys))
+                return; // the same: keeps the array
+            undoOnFailure(p, owner);
+        }
+        p.setCollectionFunc(owner, objects);
+        setKnownLinks(p, owner, p.entity.getKey(owner), keys);
     }
 
     /// A query read `obj`, which wasn't in the cache: adds it, and schedules its `@ManyToMany` arrays to be loaded.
     package void addLoadedObject(const EntityInfo info, Variant key, Object obj) {
         putToCache(info.name, key, obj);
         loadedObjects ~= LoadedObject(info.name, key, obj);
+        newObjects[cast(void*) obj] = true;
+        knownLinks.remove(cast(void*) obj); // of another row, when the caller reuses an object
         foreach (p; info) {
             if (p.manyToMany && !p.lazyLoad) {
                 Variant id = info.getKey(obj);
                 p.setCollectionFunc(obj, null); // an object that the caller reuses may hold another row's array
                 setKnownLinks(p, obj, Links(null, keyText(id), null, true));
                 arraysToLoad.add(p, id, obj);
+            } else if (p.oneToMany && !p.lazyLoad) {
+                p.setCollectionFunc(obj, null); // the same; its members are loaded with the other relations
             }
         }
     }
@@ -1107,6 +1385,7 @@ class SessionImpl : Session {
         }
         Variant key = info.getKey(obj);
         putToCache(info.name, key, obj);
+        setKnownReferences(info, obj);
         saveRelations(info, obj);
         return key;
     }
@@ -1124,6 +1403,7 @@ class SessionImpl : Session {
 		stmt.executeUpdate();
         Variant key = info.getKey(obj);
         putToCache(info.name, key, obj);
+        setKnownReferences(info, obj);
         saveRelations(info, obj);
     }
 
@@ -1157,6 +1437,8 @@ class SessionImpl : Session {
             }
             stmt.executeUpdate();
         }
+        if (peekFromCache(info.name, info.getKey(obj)) is obj)
+            setKnownReferences(info, obj);
         updateRelations(info, obj);
     }
 
@@ -1553,10 +1835,6 @@ class QueryImpl : Query
                     //trace("reading all columns");
                     sess.metaData.readAllColumns(row, r, from.startColumn);
                     sess.addLoadedObject(from.entity, key, row);
-                } else if (objectContainer !is null) {
-                    //trace("copying all properties to existing container");
-                    from.entity.copyAllProperties(objectContainer, row);
-                    sess.copyKnownLinks(from.entity, objectContainer, row);
                 }
             }
             relations[i] = row;
@@ -1568,37 +1846,43 @@ class QueryImpl : Query
                 continue;
             FromClauseItem from = query.select[i].from;
             auto ei = from.entity;
+            const bool firstReturn = sess.isFirstReturn(relations[i]);
             for (int j=0; j<ei.length; j++) {
                 auto pi = ei[j];
                 if (pi.oneToOne || pi.manyToOne) {
+                    if (sess.isChanged(pi, relations[i])) {
+                        const int column = from.startColumn + pi.columnOffset;
+                        sess.setStoredReference(pi, relations[i], r.isNull(column) ? Variant.init : r.getVariant(column));
+                        continue; // keep the change, `update` is to save it (#184)
+                    }
                     trace("updating relations for " ~ from.pathString ~ "." ~ pi.propertyName);
                     FromClauseItem rfrom = findRelation(from, pi);
                     if (rfrom !is null && rfrom.selectIndex >= 0) {
                         Object rel = relations[rfrom.selectIndex];
-                        pi.setObjectFunc(relations[i], rel);
+                        sess.setReference(pi, relations[i], rel);
                     } else {
                         if (pi.columnName !is null) {
                             trace("relation " ~ pi.propertyName ~ " has column name");
                             if (r.isNull(from.startColumn + pi.columnOffset)) {
                                 // FK is null, set NULL to field
-                                pi.setObjectFunc(relations[i], null);
+                                sess.setReference(pi, relations[i], null);
                                 trace("relation " ~ pi.propertyName ~ " has null FK");
                             } else {
                                 Variant id = r.getVariant(from.startColumn + pi.columnOffset);
                                 Object existing = sess.peekFromCache(pi.referencedEntity.name, id);
                                 if (existing !is null) {
                                     trace("existing relation found in cache");
-                                    pi.setObjectFunc(relations[i], existing);
+                                    sess.setReference(pi, relations[i], existing);
                                 } else {
                                     // FK is not null
                                     if (pi.lazyLoad) {
                                         // lazy load
                                         trace("scheduling lazy load for " ~ from.pathString ~ "." ~ pi.propertyName ~ " with FK " ~ id.toString);
-                                        LazyObjectLoader loader = new LazyObjectLoader(sess.accessor, pi, id);
-                                        pi.setObjectDelegateFunc(relations[i], &loader.load);
+                                        sess.setLazyReference(pi, relations[i], id);
                                     } else {
                                         // delayed load
                                         trace("relation " ~ pi.propertyName ~ " with FK " ~ id.toString() ~ " will be loaded later");
+                                        sess.setStoredReference(pi, relations[i], id);
                                         loadMap.add(pi, id, relations[i]); // to load later
                                     }
                                 }
@@ -1610,11 +1894,21 @@ class QueryImpl : Query
                     }
                 } else if (pi.oneToMany || pi.manyToMany) {
                     Variant id = ei.getKey(relations[i]);
+                    if (pi.manyToMany) {
+                        const bool isNew = sess.isNew(relations[i]);
+                        if (!firstReturn || (!isNew && !sess.isUnchanged(pi, relations[i], id)))
+                            continue; // done, or keep the changes, `update` is to save them (#184)
+                        if (!pi.lazyLoad) {
+                            if (!isNew) // new ones are scheduled, see addLoadedObject
+                                sess.addArrayToLoad(pi, id, relations[i]);
+                            continue;
+                        }
+                    }
                     if (pi.lazyLoad) {
                         // lazy load
                         trace("creating lazy loader for " ~ from.pathString ~ "." ~ pi.propertyName ~ " by FK " ~ id.toString);
                         sess.setLazyCollection(pi, relations[i], id);
-                    } else if (pi.oneToMany) { // for @ManyToMany see addLoadedObject: a cached object keeps its array
+                    } else {
                         // delayed load
                         trace("Relation " ~ from.pathString ~ "." ~ pi.propertyName ~ " will be loaded later by FK " ~ id.toString);
                         loadMap.add(pi, id, relations[i]); // to load later
@@ -1690,17 +1984,34 @@ class QueryImpl : Query
         foreach (ownerText, ownerList; owners) {
             foreach (owner; ownerList) {
                 Object[] objects; // each owner gets its own array and may change it
-                Variant[] keys;
                 foreach (otherText; links.get(ownerText, null)) {
-                    if (auto obj = otherText in others) {
+                    if (auto obj = otherText in others)
                         objects ~= *obj;
-                        keys ~= other.getKey(*obj);
-                    }
                 }
-                pi.setCollectionFunc(owner, objects);
-                sess.setKnownLinks(pi, owner, pi.entity.getKey(owner), keys);
+                sess.setLoadedArray(pi, owner, objects);
             }
         }
+    }
+
+    /// Adds to `own` the keys of the `info` entities that the foreign keys `keys` refer to. These are spelled differently
+    /// where the database ignores case or accents: it's asked which ones it takes for the same, as only it knows. Most
+    /// often there are none, as the rows don't exist, and one query tells so.
+    private void findSpellings(const EntityInfo info, Variant[] keys, ref Variant[Variant] own) {
+        if (keys.length == 0)
+            return;
+        const name = info.keyProperty.propertyName;
+        QueryImpl q = cast(QueryImpl) sess.createQuery("SELECT a." ~ name ~ " FROM " ~ info.name ~ " AS a WHERE a." ~ name
+                ~ " IN (" ~ createCommaSeparatedKeyList(keys) ~ ")");
+        q.timeout = timeout;
+        Variant[][] rows = q.listRows();
+        if (rows.length == 0)
+            return;
+        if (keys.length == 1) {
+            own[keys[0]] = normalize(rows[0][0]);
+            return;
+        }
+        findSpellings(info, keys[0 .. $ / 2], own);
+        findSpellings(info, keys[$ / 2 .. $], own);
     }
 
     private void delayedLoadRelations(PropertyLoadMap loadMap) {
@@ -1721,8 +2032,15 @@ class QueryImpl : Query
                 if (pi.columnName !is null) {
                     Variant[] unknownKeys;
                     Object[] list = sess.lookupCache(pi.referencedEntity.name, map.keys, unknownKeys);
-                    if (unknownKeys.length > 0) {
-                        string hql = "FROM " ~ pi.referencedEntity.name ~ " WHERE " ~ pi.referencedEntity.keyProperty.propertyName ~ " IN (" ~ createCommaSeparatedKeyList(unknownKeys) ~ ")";
+                    Variant[] keysToLoad;
+                    foreach (key; unknownKeys) {
+                        if (sess.startReference(pi, key, map[key].list))
+                            keysToLoad ~= key;
+                        else
+                            map.map.remove(key);
+                    }
+                    if (keysToLoad.length > 0) {
+                        string hql = "FROM " ~ pi.referencedEntity.name ~ " WHERE " ~ pi.referencedEntity.keyProperty.propertyName ~ " IN (" ~ createCommaSeparatedKeyList(keysToLoad) ~ ")";
                         trace("delayedLoadRelations: loading " ~ pi.propertyName ~ " HQL: " ~ hql);
                         QueryImpl q = cast(QueryImpl)sess.createQuery(hql);
                         q.timeout = timeout;
@@ -1733,17 +2051,25 @@ class QueryImpl : Query
                         trace("all objects found in cache");
                     }
                     trace("delayedLoadRelations: updating");
-                    foreach(rel; list) {
-                        trace("delayedLoadRelations: reading key from " ~ pi.referencedEntity.name);
-                        Variant key = pi.referencedEntity.getKey(rel);
-                        //trace("map length before: " ~ to!string(map.length));
-                        auto objectsToUpdate = map[key].list;
-                        //trace("map length after: " ~ to!string(map.length));
-                        //trace("updating relations with key " ~ key.toString() ~ " (" ~ to!string(objectsToUpdate.length) ~ ")");
-                        foreach(obj; objectsToUpdate) {
-                            pi.setObjectFunc(obj, rel);
-                        }
+                    Object[Variant] found; // by foreign key
+                    foreach (rel; list)
+                        found[normalize(pi.referencedEntity.getKey(rel))] = rel;
+                    if (list.length > 0) {
+                        Variant[] missing;
+                        foreach (key; keysToLoad)
+                            if (key !in found && key.type == typeid(string))
+                                missing ~= key;
+                        Variant[Variant] own;
+                        findSpellings(pi.referencedEntity, missing, own);
+                        foreach (key, ownKey; own)
+                            if (Object* rel = ownKey in found)
+                                found[key] = *rel;
                     }
+                    foreach (key, ref item; map.map)
+                        foreach (obj; item.list)
+                            sess.setReference(pi, obj, found.get(key, null)); // null: the referenced row doesn't exist
+                    foreach (key; keysToLoad)
+                        sess.finishReference(pi, key, found.get(key, null));
                 } else {
                     assert(false, "Delayed loader for non-join column is not yet implemented for OneToOne and ManyToOne");
                 }
@@ -1757,6 +2083,7 @@ class QueryImpl : Query
                 Object[] list = q.listObjects(null, loadMap);
                 trace("delayedLoadRelations oneToMany/manyToMany: objects loaded " ~ to!string(list.length));
                 EntityCollections collections = new EntityCollections();
+                Object[][Variant] others; // by foreign keys that no object in map has as its key
                 // group by referenced PK
                 foreach(rel; list) {
                     trace("delayedLoadRelations oneToMany/manyToMany: reading reference from " ~ pi.referencedEntity.name ~ "." ~ pi.referencedProperty.propertyName ~ " joinColumn=" ~ pi.referencedProperty.columnName);
@@ -1764,9 +2091,9 @@ class QueryImpl : Query
                     assert(pi.referencedProperty.getObjectFunc !is null);
                     assert(rel !is null);
                     //trace("delayedLoadRelations oneToMany: reading object " ~ rel.classinfo.toString);
-                    Object obj = pi.referencedProperty.getObjectFunc(rel);
+                    Variant key = sess.getStoredReference(pi.referencedProperty, rel);
                     //trace("delayedLoadRelations oneToMany: object is read");
-                    if (obj !is null) {
+                    if (key.hasValue) {
                         //trace("delayedLoadRelations oneToMany: object is not null");
                         //trace("pi.entity.name=" ~ pi.entity.name ~ ", obj is " ~ obj.classinfo.toString);
                         //trace("obj = " ~ obj.toString);
@@ -1774,16 +2101,33 @@ class QueryImpl : Query
                         //assert(pi.entity.keyProperty.getFunc !is null);
                         //Variant k = pi.entity.keyProperty.getFunc(obj);
                         //trace("key=" ~ k.toString);
-                        Variant key = pi.entity.getKey(obj);
-                        collections[key] ~= rel;
+                        key = normalize(key);
+                        if (key in map.map)
+                            collections[key] ~= rel;
+                        else if (map.length == 1)
+                            collections[map.keys[0]] ~= rel; // the only one that the query asked for
+                        else
+                            others[key] ~= rel;
                         //collections.add(k, rel);
                     }
                 }
+                Variant[] spelled;
+                foreach (key; others.byKey)
+                    if (key.type == typeid(string))
+                        spelled ~= key;
+                Variant[Variant] own;
+                findSpellings(pi.entity, spelled, own);
+                foreach (key, ownKey; own)
+                    collections[ownKey] ~= others[key];
                 // update objects
-                foreach(key; collections.keys) {
+                foreach(key; map.keys) {
                     auto objectsToUpdate = map[key].list;
                     foreach(obj; objectsToUpdate) {
-                        pi.setCollectionFunc(obj, collections[key]);
+                        Object[] members = collections[key];
+                        if (members.length == 0) // nothing is stored
+                            members = sess.unsavedMembers(pi, obj);
+                        sess.undoOnFailure(pi, obj);
+                        pi.setCollectionFunc(obj, members);
                     }
                 }
             }
@@ -1806,7 +2150,7 @@ class QueryImpl : Query
 
         const bool outermost = sess.startLoading();
         scope(exit) sess.endLoading();
-        scope(failure) if (outermost) sess.forgetLoadedObjects();
+        scope(failure) if (outermost) sess.forgetLoadedObjects(placeFirstObjectHere !is null);
 
         Object[] res;
 
@@ -1832,6 +2176,14 @@ class QueryImpl : Query
         }
         if (outermost)
             loadArrays();
+        if (placeFirstObjectHere !is null && res.length > 0 && res[0] !is placeFirstObjectHere) {
+            // the session knew the object: after its relations were read again, the caller's object becomes a copy
+            const entity = query.select[0].from.entity;
+            entity.copyAllProperties(placeFirstObjectHere, res[0]);
+            sess.copyKnownLinks(entity, placeFirstObjectHere, res[0]);
+            if (outermost)
+                loadArrays(); // copying loads lazy references: the arrays of these objects
+        }
         trace("Exiting listObjects " ~ query.hql);
         return res.length > 0 ? res : null;
     }
@@ -1869,16 +2221,23 @@ class LazyObjectLoader {
     const PropertyInfo pi;
     Variant id;
     SessionAccessor sess;
-    this(SessionAccessor sess, const PropertyInfo pi, Variant id) {
+    private Object owner;
+    /// `owner` is the object with the reference.
+    this(SessionAccessor sess, const PropertyInfo pi, Variant id, Object owner = null) {
         trace("Created lazy loader for " ~ pi.referencedEntityName ~ " with id " ~ id.toString);
         this.pi = pi;
         this.id = id;
         this.sess = sess;
+        this.owner = owner;
     }
     Object load() {
         trace("LazyObjectLoader.load()");
         trace("lazy loading of " ~ pi.referencedEntityName ~ " with id " ~ id.toString);
-        return sess.get().loadObject(pi.referencedEntityName, id);
+        SessionImpl session = sess.get();
+        Object res = session.loadObject(pi.referencedEntityName, id);
+        if (owner !is null && pi.loaderContextFunc !is null && pi.loaderContextFunc(owner) is cast(void*) this)
+            session.lazyReferenceLoaded(pi, owner, res);
+        return res;
     }
 }
 

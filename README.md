@@ -67,8 +67,13 @@ A `@OneToMany` or `@ManyToMany` property is an array (`Role[] roles`) or a lazy 
    of a `@ManyToMany` are arrays, reading one object reads everything that is linked to it, directly or not.
  - A lazy collection is loaded when it's first used, which needs the session to be open. Prefer it where many objects
    are linked, at least on one side of the relation.
- - An object that the session already knows keeps its `@ManyToMany` arrays when it's queried again. To see links that
-   were added since, also through the other side in the same session, call `clear()` or open another session first.
+
+When a query returns an object that the session already knows, it's the same object:
+ - Its simple properties stay as they are. `refresh` reads them again.
+ - Its relations are read again. A `@ManyToOne`, `@OneToOne` or `@ManyToMany` property with a change that isn't saved
+   yet stays as it is, too, until `update` saves it. (For `@OneToOne`, that's the side with the join column: `update`
+   doesn't save the other one.) An object already in a relation that isn't returned by the query itself doesn't get its
+   own relations read again.
 
 ## Sample code:
 

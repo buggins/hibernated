@@ -2223,6 +2223,575 @@ unittest {
     });
 }
 
+version (unittest) {
+    // relations with unsaved changes, which queries must keep (#184)
+    @Entity
+    static class KeepUser {
+        @Id long id;
+        string name;
+        @ManyToOne @JoinColumn("main_fk") KeepRole main;
+        @ManyToOne @JoinColumn("second_fk") Lazy!KeepRole second;
+        @ManyToMany LazyCollection!KeepRole roles;
+        @ManyToMany KeepTag[] tags;
+        KeepTeam team;
+        @ManyToMany LazyCollection!KeepTeam follows;
+    }
+
+    @Entity
+    static class KeepRole {
+        @Id long id;
+        string name;
+        @ManyToMany LazyCollection!KeepUser users;
+    }
+
+    @Embeddable
+    static class KeepPageId {
+        long bookNo;
+        int pageNo;
+        bool opEquals(const KeepPageId o) const @safe {
+            return bookNo == o.bookNo && pageNo == o.pageNo;
+        }
+        override bool opEquals(Object o) const @safe {
+            auto id = cast(KeepPageId) o;
+            return id !is null && opEquals(id);
+        }
+        override size_t toHash() const @safe nothrow {
+            return cast(size_t) bookNo * 31 + pageNo;
+        }
+    }
+
+    @Entity
+    static class KeepPage {
+        @EmbeddedId KeepPageId pageId;
+        int n;
+        @ManyToOne @JoinColumn("book_no") KeepBook book; // a column of the key
+    }
+
+    @Entity
+    static class KeepBook {
+        @Id long id;
+        int n;
+        @OneToMany("book") KeepPage[] pages;
+    }
+
+    // Loading role 1 reads its team, whose members include the user with the reference to the role.
+    @Entity
+    static class StaleTeam {
+        @Id long id;
+        int n;
+        StaleUser[] members;
+    }
+
+    @Entity
+    static class StaleRole {
+        @Id long id;
+        int n;
+        StaleTeam team;
+        @ManyToMany KeepTag[] tags;
+    }
+
+    @Entity
+    static class StaleUser {
+        @Id long id;
+        int n;
+        StaleTeam team;
+        Lazy!StaleRole role;
+    }
+
+    @Entity
+    static class KeepOwner {
+        @Id long id;
+        int age;
+        @OneToOne @JoinColumn("badge_fk") KeepBadge badge;
+    }
+
+    @Entity
+    static class KeepBadge {
+        @Id long id;
+        int color;
+        @OneToOne("badge") KeepOwner owner;
+    }
+
+    @Entity
+    static class KeepTeam {
+        @Id long id;
+        string name;
+        KeepUser[] members;
+    }
+
+    @Entity
+    static class KeepTag {
+        @Id long id;
+        string name;
+        @ManyToMany KeepUser[] users;
+    }
+}
+
+unittest {
+    // a query that returns an object the session knows keeps its unsaved changes and refreshes the rest (#184)
+    import std.algorithm : map;
+    import std.array : array, join;
+    import std.exception : assertThrown;
+    EntityMetaData schema = new SchemaInfoImpl!(KeepUser, KeepRole, KeepTag, KeepTeam, KeepOwner, KeepBadge, KeepPageId, KeepPage, KeepBook,
+            StaleTeam, StaleRole, StaleUser);
+    DataSource ds = getUnitTestDataSource();
+    if (ds is null)
+        return; // DB tests disabled
+    SessionFactory factory = new SessionFactoryImpl(schema, getUnitTestDialect(), ds);
+    scope(exit) factory.close();
+    {
+        Connection conn = ds.getConnection();
+        scope(exit) conn.close();
+        factory.getDBMetaData().updateDBSchema(conn, true, true);
+    }
+    void execute(Session sess, string[] sqls...) {
+        sess.doWork((Connection conn) {
+            foreach (sql; sqls) {
+                Statement stmt = conn.createStatement();
+                scope(exit) stmt.close();
+                stmt.executeUpdate(sql);
+            }
+        });
+    }
+    // "main second roles tags" of a user in the database, 0 for null
+    string stored(Session sess, long id = 1) {
+        string res;
+        sess.doWork((Connection conn) {
+            foreach (sql; ["SELECT COALESCE(main_fk, 0) FROM keep_user WHERE id=", "SELECT COALESCE(second_fk, 0) FROM keep_user WHERE id=",
+                    "SELECT keep_role_fk FROM keep_role_keep_users WHERE keep_user_fk=", "SELECT keep_tag_fk FROM keep_tag_keep_users WHERE keep_user_fk="]) {
+                Statement stmt = conn.createStatement();
+                scope(exit) stmt.close();
+                ResultSet rs = stmt.executeQuery(sql ~ to!string(id) ~ " ORDER BY 1");
+                scope(exit) rs.close();
+                res ~= res.length > 0 ? " " : "";
+                while (rs.next())
+                    res ~= to!string(rs.getLong(1));
+            }
+        });
+        return res;
+    }
+    // the same for an object
+    string state(KeepUser u) {
+        string ids(T)(T[] list) {
+            return list.map!(o => to!string(o.id)).array.sort.release.join;
+        }
+        return to!string(u.main is null ? 0 : u.main.id) ~ " " ~ to!string(u.second.get() is null ? 0 : u.second.get().id)
+            ~ " " ~ ids(u.roles.get()) ~ " " ~ ids(u.tags);
+    }
+    void run(void delegate(Session, KeepUser) test, bool loaded = true) {
+        Session sess = factory.openSession();
+        scope(exit) sess.close();
+        foreach (table; ["keep_team_keep_users", "keep_role_keep_users", "keep_tag_keep_users", "keep_user", "keep_role", "keep_tag", "keep_team"])
+            execute(sess, "DELETE FROM " ~ table);
+        execute(sess, "INSERT INTO keep_role (id, name) VALUES (1, 'r'), (2, 'r'), (3, 'r')",
+            "INSERT INTO keep_tag (id, name) VALUES (1, 't'), (2, 't'), (3, 't')",
+            "INSERT INTO keep_team (id, name) VALUES (1, 't'), (2, 't')",
+            "INSERT INTO keep_user (id, name, main_fk, second_fk, keep_team_fk) VALUES (1, 'old', 1, 1, 1), (2, 'other', 2, 2, 2)",
+            "INSERT INTO keep_role_keep_users (keep_role_fk, keep_user_fk) VALUES (1, 1), (2, 2)",
+            "INSERT INTO keep_tag_keep_users (keep_tag_fk, keep_user_fk) VALUES (1, 1), (2, 2)");
+        auto u = sess.get!KeepUser(1L);
+        if (loaded)
+            assert(state(u) == "1 1 1 1");
+        test(sess, u);
+    }
+    void query(Session sess, KeepUser u) {
+        foreach (hql; ["FROM KeepUser WHERE id=1", "FROM KeepUser AS u LEFT JOIN FETCH u.main AS m WHERE u.id=1",
+                "FROM KeepUser AS u LEFT JOIN FETCH u.second AS s WHERE u.id=1"])
+            assert(sess.createQuery(hql).uniqueResult!KeepUser() is u);
+        assert(sess.createQuery("FROM KeepUser").list!KeepUser().canFind!(x => x is u));
+    }
+    void change(Session sess, KeepUser u, long id) {
+        u.name = "new";
+        u.main = sess.get!KeepRole(id);
+        u.second = sess.get!KeepRole(id);
+        u.roles = [sess.get!KeepRole(id)];
+        u.tags = [sess.get!KeepTag(id)];
+    }
+    void changeStored(Session sess, long id) {
+        const key = to!string(id);
+        execute(sess, "UPDATE keep_user SET main_fk=" ~ key ~ ", second_fk=" ~ key ~ " WHERE id=1",
+            "UPDATE keep_role_keep_users SET keep_role_fk=" ~ key ~ " WHERE keep_user_fk=1",
+            "UPDATE keep_tag_keep_users SET keep_tag_fk=" ~ key ~ " WHERE keep_user_fk=1");
+    }
+    foreach (loaded; [true, false]) {
+        run((sess, u) {
+            // changes are kept and saved
+            change(sess, u, 2);
+            query(sess, u);
+            assert(state(u) == "2 2 2 2" && u.name == "new");
+            sess.update(u);
+            assert(stored(sess) == "2 2 2 2");
+            // what was saved isn't a change any more
+            changeStored(sess, 3);
+            query(sess, u);
+            assert(state(u) == "3 3 3 3" && u.name == "new");
+        }, loaded);
+        run((sess, u) {
+            // without changes, the relations are read again, as before
+            changeStored(sess, 3);
+            query(sess, u);
+            assert(state(u) == "3 3 3 3");
+            // a change back to the stored state isn't one, either
+            change(sess, u, 2);
+            change(sess, u, 3);
+            changeStored(sess, 1);
+            query(sess, u);
+            assert(state(u) == "1 1 1 1");
+        }, loaded);
+        run((sess, u) {
+            // removed relations stay removed
+            u.main = null;
+            u.second = cast(KeepRole) null;
+            u.roles = (KeepRole[]).init;
+            u.tags = null;
+            query(sess, u);
+            assert(state(u) == "0 0  ");
+            sess.update(u);
+            assert(stored(sess) == "0 0  ");
+            query(sess, u);
+            assert(state(u) == "0 0  ");
+            execute(sess, "UPDATE keep_user SET main_fk=2, second_fk=2 WHERE id=1");
+            query(sess, u);
+            assert(state(u) == "2 2  ");
+        }, loaded);
+    }
+    run((sess, u) {
+        // each relation for itself: the changed one stays, the others are read again
+        u.main = sess.get!KeepRole(2L);
+        u.tags ~= sess.get!KeepTag(2L);
+        changeStored(sess, 3);
+        query(sess, u);
+        assert(state(u) == "2 3 3 12");
+        sess.update(u);
+        assert(stored(sess) == "2 3 3 23");
+    });
+    run((sess, u) {
+        // changed in place
+        u.roles.get()[0] = sess.get!KeepRole(2L);
+        u.tags[0] = sess.get!KeepTag(2L);
+        query(sess, u);
+        assert(state(u) == "1 1 2 2");
+    });
+    run((sess, u) {
+        // the unloaded reference and collection of another object; nothing else loads role 3
+        execute(sess, "UPDATE keep_user SET second_fk=3 WHERE id=2");
+        auto other = sess.get!KeepUser(2L);
+        u.second = other.second;
+        u.roles = other.roles;
+        assert(!u.second.loaded && !u.roles.loaded);
+        assert(sess.createQuery("FROM KeepUser WHERE id=1").uniqueResult!KeepUser() is u);
+        assert(state(u) == "1 3 2 1");
+        assert(sess.createQuery("FROM KeepUser WHERE id=1").uniqueResult!KeepUser() is u);
+        sess.update(u);
+        assert(stored(sess) == "1 3 2 1" && stored(sess, 2) == "2 3 2 2");
+        assert(state(other) == "2 3 2 2");
+    }, false);
+    run((sess, u) {
+        // saved objects: the other sides, saved or loaded before, get the links saved since
+        auto r = new KeepRole();
+        r.id = 4;
+        r.name = "r";
+        auto t = new KeepTag();
+        t.id = 4;
+        t.name = "t";
+        sess.save(r);
+        sess.save(t);
+        assert(r.users.get().length == 0);
+        auto added = new KeepUser();
+        added.id = 5;
+        added.name = "added";
+        added.main = r;
+        added.second = r;
+        added.roles = [r];
+        added.tags = [t];
+        sess.save(added);
+        assert(sess.get!KeepRole(4L) is r && sess.get!KeepTag(4L) is t);
+        assert(r.users.get() == [added] && t.users == [added]);
+        // the saved object itself
+        added.main = u.main;
+        added.tags = u.tags.dup;
+        assert(sess.get!KeepUser(5L) is added && state(added) == "1 4 4 1");
+        sess.update(added);
+        assert(stored(sess, 5) == "1 4 4 1");
+    });
+    run((sess, u) {
+        // the referenced row doesn't exist: null, until it does; a change is kept
+        execute(sess, "UPDATE keep_user SET main_fk=9 WHERE id=2");
+        auto other = sess.get!KeepUser(2L);
+        assert(other.main is null);
+        execute(sess, "INSERT INTO keep_role (id, name) VALUES (9, 'r')");
+        assert(sess.get!KeepUser(2L) is other && other.main.id == 9);
+        execute(sess, "UPDATE keep_user SET main_fk=10 WHERE id=2");
+        assert(sess.get!KeepUser(2L) is other && other.main is null);
+        sess.clear();
+        other = sess.get!KeepUser(2L);
+        other.main = sess.get!KeepRole(3L);
+        assert(sess.get!KeepUser(2L) is other && other.main.id == 3);
+        execute(sess, "INSERT INTO keep_role (id, name) VALUES (10, 'r')");
+        assert(sess.get!KeepUser(2L) is other && other.main.id == 3);
+    });
+    run((sess, u) {
+        // @OneToMany arrays hold what is stored, also when an object in them has an unsaved change
+        auto t1 = sess.get!KeepTeam(1L);
+        auto t2 = sess.get!KeepTeam(2L);
+        assert(u.team is t1 && t1.members == [u] && t2.members.length == 1);
+        u.team = t2;
+        t1.members = null;
+        auto teams = sess.createQuery("FROM KeepTeam ORDER BY id").list!KeepTeam();
+        assert(teams[0] is t1 && t1.members == [u] && t2.members.length == 1 && t2.members[0].id == 2);
+        assert(u.team is t2);
+        sess.update(u);
+        sess.createQuery("FROM KeepTeam ORDER BY id").list!KeepTeam();
+        assert(t2.members.length == 2 && t1.members.length == 0);
+    });
+    run((sess, u) {
+        // loading a collection runs a query that returns its owner: it still counts as unchanged afterwards
+        execute(sess, "INSERT INTO keep_team_keep_users (keep_team_fk, keep_user_fk) VALUES (1, 1)");
+        assert(!u.follows.loaded && u.follows.get() == [u.team]);
+        execute(sess, "INSERT INTO keep_team_keep_users (keep_team_fk, keep_user_fk) VALUES (2, 1)");
+        sess.update(u); // writes no links
+        assert(sess.get!KeepUser(1L) is u && u.follows.get().length == 2);
+    });
+    run((sess, u) {
+        // a @OneToMany array without stored members keeps those that aren't saved yet
+        auto team = sess.get!KeepTeam(2L);
+        auto old = team.members[0];
+        old.team = null;
+        sess.update(old);
+        auto added = new KeepUser();
+        added.id = 5;
+        added.name = "added";
+        added.team = team;
+        u.team = team;
+        team.members = [old, u, added];
+        assert(sess.get!KeepTeam(2L) is team && team.members == [u, added]);
+        sess.update(u);
+        assert(sess.get!KeepTeam(2L) is team && team.members == [u]);
+        // u now refers to another team, unsaved, and isn't stored in this one any more
+        u.team = sess.get!KeepTeam(1L);
+        execute(sess, "UPDATE keep_user SET keep_team_fk=NULL WHERE id=1");
+        assert(sess.get!KeepTeam(2L) is team && team.members.length == 0);
+    });
+    run((sess, u) {
+        // a query fails after it set relations of objects known before: they get the old ones back
+        sess.clear();
+        execute(sess, "INSERT INTO keep_tag_keep_users (keep_tag_fk, keep_user_fk) VALUES (3, 2)");
+        u = sess.get!KeepUser(1L);
+        auto role = u.main;
+        auto tag = u.tags[0];
+        execute(sess, "UPDATE keep_user SET main_fk=3 WHERE id=1",
+            "UPDATE keep_tag_keep_users SET keep_tag_fk=3 WHERE keep_user_fk=1",
+            "ALTER TABLE keep_role_keep_users RENAME TO links_away");
+        // tag 3 is new, and so is user 2 in it, whose reference to role 2 can't be read
+        execute(sess, "ALTER TABLE keep_role RENAME TO role_away");
+        assertThrown!Exception(sess.createQuery("FROM KeepUser WHERE id=1").uniqueResult!KeepUser());
+        assert(u.main is role && u.tags == [tag]);
+        execute(sess, "ALTER TABLE role_away RENAME TO keep_role", "ALTER TABLE keep_tag RENAME TO tag_away");
+        // now role 3 is read, then the tags fail
+        assertThrown!Exception(sess.createQuery("FROM KeepUser WHERE id=1").uniqueResult!KeepUser());
+        assert(u.main is role && u.tags == [tag]);
+        assert(u.second.get() is role);
+        execute(sess, "ALTER TABLE tag_away RENAME TO keep_tag", "ALTER TABLE links_away RENAME TO keep_role_keep_users");
+        // nothing counts as changed
+        query(sess, u);
+        assert(state(u) == "3 1 1 3");
+        assert(u.tags[0].users.length == 2);
+    });
+    run((sess, u) {
+        // another object for a known row gets the relations as they are stored now, and the unsaved changes
+        changeStored(sess, 3);
+        u.tags = [sess.get!KeepTag(2L)];
+        auto copy = new KeepUser();
+        sess.load(copy, 1L);
+        assert(state(copy) == "3 3 3 2" && state(u) == "3 3 3 2" && copy.tags !is u.tags);
+    });
+    run((sess, u) {
+        // it may have a @OneToOne reference, whose object is read by the same query and may be known, too
+        execute(sess, "DELETE FROM keep_badge", "DELETE FROM keep_owner", "INSERT INTO keep_badge (id, color) VALUES (1, 5), (2, 6)",
+            "INSERT INTO keep_owner (id, age, badge_fk) VALUES (1, 30, 1)");
+        auto owner = sess.get!KeepOwner(1L);
+        assert(owner.badge.color == 5 && owner.badge.owner is owner);
+        auto copy = new KeepOwner();
+        sess.load(copy, 1L);
+        assert(copy.id == 1 && copy.age == 30 && copy.badge is owner.badge);
+        auto badge = new KeepBadge();
+        sess.load(badge, 1L);
+        assert(badge.id == 1 && badge.color == 5 && badge.owner is owner);
+        // a change of the reference is kept, the other side shows what is stored
+        auto badge2 = sess.get!KeepBadge(2L);
+        owner.badge = badge2;
+        assert(sess.get!KeepOwner(1L) is owner && owner.badge is badge2);
+        owner.badge = null;
+        assert(sess.get!KeepOwner(1L) is owner && owner.badge is null);
+        assert(sess.get!KeepBadge(1L).owner is owner && owner.badge is null);
+    });
+    run((sess, u) {
+        // loading a lazy reference returns its owner with another foreign key than before: that one counts
+        execute(sess, "DELETE FROM stale_user", "DELETE FROM stale_role", "DELETE FROM stale_team",
+            "INSERT INTO stale_team (id, n) VALUES (1, 0), (2, 0)",
+            "INSERT INTO stale_role (id, n, stale_team_fk) VALUES (1, 0, 2), (3, 0, 1)",
+            "INSERT INTO stale_user (id, n, stale_team_fk, stale_role_fk) VALUES (1, 0, 1, 1)");
+        auto user = sess.get!StaleUser(1L);
+        assert(!user.role.loaded);
+        execute(sess, "UPDATE stale_user SET stale_team_fk=2, stale_role_fk=3 WHERE id=1");
+        assert(user.role.get().id == 3 && user.team.id == 2);
+        execute(sess, "UPDATE stale_user SET stale_role_fk=1 WHERE id=1");
+        assert(sess.get!StaleUser(1L) is user && user.role.get().id == 1);
+        // copied to another object before, it's still the one from before there
+        execute(sess, "INSERT INTO stale_team (id, n) VALUES (3, 0)", "UPDATE stale_role SET stale_team_fk=3 WHERE id=3",
+            "INSERT INTO stale_user (id, n, stale_team_fk, stale_role_fk) VALUES (2, 0, 1, 3)");
+        sess.clear();
+        user = sess.get!StaleUser(1L);
+        auto other = sess.get!StaleUser(2L);
+        assert(!other.role.loaded);
+        user.role = other.role;
+        execute(sess, "UPDATE stale_user SET stale_team_fk=3, stale_role_fk=1 WHERE id=2");
+        assert(user.role.get().id == 3 && other.role.get().id == 1);
+        // a copy of an object loads its lazy references, with their arrays
+        execute(sess, "DELETE FROM keep_tag_stale_roles", "INSERT INTO keep_tag_stale_roles (stale_role_fk, keep_tag_fk) VALUES (1, 1), (1, 2)",
+            "UPDATE stale_user SET stale_team_fk=NULL, stale_role_fk=1 WHERE id=1");
+        sess.clear();
+        user = sess.get!StaleUser(1L);
+        assert(!user.role.loaded);
+        auto copy = new StaleUser();
+        sess.load(copy, 1L);
+        assert(copy.role.get().tags.length == 2);
+    });
+    run((sess, u) {
+        // the unloaded reference of another object, which has changed since: it's the one from before
+        auto other = sess.get!KeepUser(2L);
+        execute(sess, "UPDATE keep_user SET second_fk=3 WHERE id=2");
+        sess.clear();
+        u = sess.get!KeepUser(1L);
+        other = sess.get!KeepUser(2L);
+        assert(!other.second.loaded);
+        u.second = other.second;
+        other.second = other.main;
+        assert(u.second.get().id == 3 && other.second.get().id == 2);
+    });
+    run((sess, u) {
+        // null elements, to be filled in later
+        u.tags.length = 2;
+        assert(sess.get!KeepUser(1L) is u && u.tags.length == 2 && u.tags[0].id == 1 && u.tags[1] is null);
+        u.tags[1] = sess.get!KeepTag(2L);
+        sess.update(u);
+        assert(stored(sess) == "1 1 1 12");
+    });
+    run((sess, u) {
+        // an object that is used again for a row without members
+        auto team = u.team;
+        execute(sess, "INSERT INTO keep_team (id, name) VALUES (3, 't')");
+        assert(team.members.length == 1);
+        sess.clear();
+        sess.load(team, 3L);
+        assert(team.id == 3 && team.members.length == 0);
+    });
+    run((sess, u) {
+        // members whose reference is a column of their @EmbeddedId
+        execute(sess, "DELETE FROM keep_page", "DELETE FROM keep_book", "INSERT INTO keep_book (id, n) VALUES (1, 0)",
+            "INSERT INTO keep_page (book_no, page_no, n) VALUES (1, 1, 0), (1, 2, 0)");
+        auto book = sess.get!KeepBook(1L);
+        assert(book.pages.length == 2);
+        execute(sess, "DELETE FROM keep_page");
+        auto added = new KeepPage();
+        book.pages ~= added;
+        assert(sess.get!KeepBook(1L) is book && book.pages == [added]);
+        added.pageId = new KeepPageId();
+        added.pageId.bookNo = 1;
+        added.pageId.pageNo = 3;
+        assert(sess.get!KeepBook(1L) is book && book.pages == [added]);
+        added.book = book;
+        sess.save(added);
+        assert(sess.get!KeepBook(1L) is book && book.pages == [added]);
+        execute(sess, "DELETE FROM keep_page");
+        assert(sess.get!KeepBook(1L) is book && book.pages.length == 0);
+    });
+    // runs a query that fails because the table is missing
+    void failingQuery(Session sess, string hql, string table) {
+        execute(sess, "ALTER TABLE " ~ table ~ " RENAME TO table_away");
+        assertThrown!Exception(sess.createQuery(hql).listObjects());
+        execute(sess, "ALTER TABLE table_away RENAME TO " ~ table);
+    }
+    run((sess, u) {
+        // the array of tags is set, then role 2 of user 2, who has the new tag, can't be loaded; u.second isn't loaded
+        // and gets a role that the session knows
+        execute(sess, "INSERT INTO keep_tag_keep_users (keep_tag_fk, keep_user_fk) VALUES (3, 2)");
+        execute(sess, "UPDATE keep_user SET second_fk=2 WHERE id=1");
+        sess.clear();
+        u = sess.get!KeepUser(1L);
+        auto tags = u.tags;
+        auto role3 = sess.get!KeepRole(3L);
+        assert(tags.length == 1 && !u.second.loaded);
+        execute(sess, "UPDATE keep_tag_keep_users SET keep_tag_fk=3 WHERE keep_user_fk=1");
+        execute(sess, "UPDATE keep_user SET second_fk=3 WHERE id=1");
+        failingQuery(sess, "FROM KeepUser WHERE id=1", "keep_role");
+        assert(u.tags is tags && !u.second.loaded);
+        assert(u.second.get().id == 2);
+        assert(sess.get!KeepUser(1L) is u && state(u) == "1 3 1 3" && u.second.get() is role3);
+    }, false);
+    run((sess, u) {
+        // the members of a team are set, then the tag of the new one can't be loaded
+        auto team = u.team;
+        auto members = team.members;
+        assert(members == [u]);
+        execute(sess, "INSERT INTO keep_user (id, name, keep_team_fk) VALUES (3, 'new', 1)",
+            "INSERT INTO keep_tag_keep_users (keep_tag_fk, keep_user_fk) VALUES (3, 3)");
+        failingQuery(sess, "FROM KeepTeam WHERE id=1", "keep_tag");
+        assert(team.members is members);
+        assert(sess.get!KeepTeam(1L) is team && team.members.length == 2);
+    });
+    run((sess, u) {
+        // an object changed right after it was saved
+        auto added = new KeepUser();
+        added.id = 5;
+        added.name = "added";
+        added.main = added.second = u.main;
+        sess.save(added);
+        added.main = null;
+        added.second = cast(KeepRole) null;
+        assert(sess.get!KeepUser(5L) is added && state(added) == "0 0  ");
+    });
+    run((sess, u) {
+        // unchanged arrays stay the same, and the unloaded collection of another object isn't loaded
+        auto tags = u.tags;
+        u.roles = sess.get!KeepUser(2L).roles;
+        query(sess, u);
+        assert(u.tags is tags && !u.roles.loaded && state(u) == "1 1 2 1");
+        // with another key, the collections aren't replaced by those of that row
+        u.id = 7;
+        assert(sess.createQuery("FROM KeepUser WHERE id=1").uniqueResult!KeepUser() is u);
+        assert(state(u) == "1 1 2 1");
+        // an object that is used again for another row: its changes are gone
+        u.main = sess.get!KeepRole(3L);
+        sess.clear();
+        auto n = sess.get!KeepUser(1L);
+        n.main = sess.get!KeepRole(3L);
+        n.tags = [sess.get!KeepTag(3L)];
+        execute(sess, "INSERT INTO keep_user (id, name, main_fk) VALUES (8, 'x', 1)");
+        sess.load(n, 8L);
+        assert(n.id == 8 && state(n) == "1 0  ");
+    });
+    run((sess, u) {
+        // a failed update or save leaves a change that queries keep
+        u.tags = [sess.get!KeepTag(2L)];
+        execute(sess, "CREATE TRIGGER no_tags BEFORE INSERT ON keep_tag_keep_users BEGIN SELECT RAISE(ABORT, 'no'); END");
+        assertThrown!Exception(sess.update(u));
+        auto added = new KeepUser();
+        added.id = 6;
+        added.name = "added";
+        added.roles = [u.main];
+        added.tags = [sess.get!KeepTag(3L)];
+        assertThrown!Exception(sess.save(added));
+        execute(sess, "DROP TRIGGER no_tags");
+        query(sess, u);
+        assert(state(u) == "1 1 1 2");
+        assert(sess.get!KeepUser(6L) is added && added.tags.length == 1);
+        sess.update(u);
+        sess.update(added);
+        assert(stored(sess) == "1 1 1 2" && stored(sess, 6) == "0 0 1 3");
+    });
+}
+
 unittest {
     // join-table statements bind the keys as parameters; HQL key literals write dates in ISO form (#122)
     import hibernated.dialects.mysqldialect : MySQLDialect;

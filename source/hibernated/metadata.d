@@ -213,7 +213,7 @@ public:
     immutable SetObjectDelegateFunc setObjectDelegateFunc;
     immutable SetCollectionDelegateFunc setCollectionDelegateFunc;
     immutable IsLoadedFunc isLoadedFunc;
-    package immutable LoaderContextFunc loaderContextFunc; // for a lazy @ManyToMany
+    package immutable LoaderContextFunc loaderContextFunc; // for a lazy @ManyToMany, @ManyToOne or @OneToOne
     immutable GeneratorFunc generatorFunc;
 
     /// For an embedded property: the column of `part`, a property of the embedded class, with the column prefix.
@@ -2626,6 +2626,12 @@ string getOneToOnePropertyDef(T, immutable string m)() {
             "    " ~ entityClassName ~ " entity = cast(" ~ entityClassName ~ ")obj; \n" ~
             "    return " ~ getLazyPropertyLoadedCode!(T,m) ~ ";\n" ~
             " }\n";
+    immutable string loaderContextFuncDef = !isLazy ? "null" :
+    "\n" ~
+        "function(Object obj) { \n" ~
+            "    " ~ entityClassName ~ " entity = cast(" ~ entityClassName ~ ")obj; \n" ~
+            "    return " ~ getLazyPropertyLoadedCode!(T, m, "loaderContext") ~ ";\n" ~
+            " }\n";
 
     return "    new PropertyInfo(" ~
             quoteString(propertyName) ~ ", " ~
@@ -2655,7 +2661,9 @@ string getOneToOnePropertyDef(T, immutable string m)() {
             setCollectionDelegateFuncDef ~ ", " ~
             isLoadedFuncDef ~ ", " ~
             quoteBool(isLazy) ~ ", " ~ // lazy
-            "false" ~ // collection
+            "false, " ~ // collection
+            "null, " ~ // joinTable
+            loaderContextFuncDef ~
             ")";
 }
 
@@ -2752,6 +2760,12 @@ string getManyToOnePropertyDef(T, immutable string m)() {
             "    " ~ entityClassName ~ " entity = cast(" ~ entityClassName ~ ")obj; \n" ~
             "    return " ~ getLazyPropertyLoadedCode!(T,m) ~ ";\n" ~
             " }\n";
+    immutable string loaderContextFuncDef = !isLazy ? "null" :
+    "\n" ~
+        "function(Object obj) { \n" ~
+            "    " ~ entityClassName ~ " entity = cast(" ~ entityClassName ~ ")obj; \n" ~
+            "    return " ~ getLazyPropertyLoadedCode!(T, m, "loaderContext") ~ ";\n" ~
+            " }\n";
 
     return "    new PropertyInfo(" ~
             quoteString(propertyName) ~ ", " ~
@@ -2781,7 +2795,9 @@ string getManyToOnePropertyDef(T, immutable string m)() {
             setCollectionDelegateFuncDef ~ ", " ~
             isLoadedFuncDef ~ ", " ~
             quoteBool(isLazy) ~ ", " ~ // lazy
-            "false" ~ // collection
+            "false, " ~ // collection
+            "null, " ~ // joinTable
+            loaderContextFuncDef ~
             ")";
 }
 
@@ -3552,7 +3568,7 @@ abstract class SchemaInfo : EntityMetaData {
      * sorting-key columns). The key's value wins: a related entity whose key differs from it is not
      * stored, and loading the entity again gives the one the key column refers to.
      */
-    private static bool isEmbeddedKeyColumn(const EntityInfo ei, string columnName) {
+    package static bool isEmbeddedKeyColumn(const EntityInfo ei, string columnName) {
         auto key = ei.getKeyProperty();
         if (key is null || !key.embedded)
             return false;
