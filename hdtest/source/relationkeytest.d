@@ -1,6 +1,6 @@
 module relationkeytest;
 
-import std.algorithm : map, sort;
+import std.algorithm : filter, map, sort;
 import std.array : array;
 import std.conv : to;
 import std.datetime : Date, days;
@@ -207,5 +207,87 @@ class RelationKeyTest : HibernateTest {
             // one DELETE each is slow on ClickHouse
             sess.remove(l);
         }
+    }
+
+    @Test("relationkeys.links-added-elsewhere")
+    void linksAddedElsewhereTest() {
+        Date[] days = [Date(1901, 2, 4), Date(2019, 9, 16), Date(2020, 2, 29)];
+        Session sess = sessionFactory.openSession();
+        scope(exit) sess.close();
+        Holiday[] holidays;
+        foreach (d; days) {
+            Holiday h = new Holiday();
+            h.day = d;
+            h.title = "day";
+            sess.save(h);
+            holidays ~= h;
+        }
+        Label saved = new Label();
+        saved.name = "it's\\";
+        saved.holidays = [holidays[0]];
+        sess.save(saved);
+        sess.close();
+
+        Date[] stored() {
+            Session s = sessionFactory.openSession();
+            scope(exit) s.close();
+            return holidayDays(s.get!Label(saved.name));
+        }
+
+        sess = sessionFactory.openSession();
+        Label l = sess.get!Label(saved.name);
+        assert(holidayDays(l) == days[0 .. 1]);
+        // the other side adds a link after the collection was loaded: update keeps it (#190)
+        Holiday h = sess.get!Holiday(days[1]);
+        h.labels.get() ~= l;
+        sess.update(h);
+        l.weight = 1;
+        sess.update(l);
+        // a link that both sides add is stored once
+        h = sess.get!Holiday(days[2]);
+        h.labels.get() ~= l;
+        sess.update(h);
+        l.holidays.get() ~= h;
+        sess.update(l);
+        sess.close();
+        assert(stored() == days, to!string(stored()));
+
+        sess = sessionFactory.openSession();
+        l = sess.get!Label(saved.name);
+        l.holidays = l.holidays.get().filter!(o => o.day != days[1]).array;
+        sess.update(l);
+        sess.update(l);
+        sess.close();
+        assert(stored() == [days[0], days[2]], to!string(stored()));
+
+        version (USE_MYSQL) {
+            // A link that was added elsewhere with another spelling of the key, the same for MySQL: adding it here
+            // replaces that row. The stored key reads back in a form that differs from the entity's.
+            if (cast(MySQLDialect) buildDialect() !is null) { // not in the "full" configuration
+                sess = sessionFactory.openSession();
+                Label abc = new Label();
+                abc.name = "Abc";
+                sess.save(abc);
+                h = sess.get!Holiday(days[0]);
+                assert(labelNames(h) == [saved.name]);
+                sess.doWork((Connection conn) {
+                    Statement stmt = conn.createStatement();
+                    scope(exit) stmt.close();
+                    stmt.executeUpdate("INSERT INTO holiday_labels (holiday_fk, label_fk) VALUES ('1901-02-04', 'aBC')");
+                });
+                h.labels.get() ~= abc;
+                sess.update(h);
+                sess.close();
+                sess = sessionFactory.openSession();
+                assert(labelNames(sess.get!Holiday(days[0])) == ["Abc", saved.name]);
+                sess.remove(sess.get!Label("Abc"));
+                sess.close();
+            }
+        }
+
+        sess = sessionFactory.openSession();
+        sess.remove(sess.get!Label(saved.name));
+        foreach (d; days)
+            sess.remove(sess.get!Holiday(d));
     }
 }

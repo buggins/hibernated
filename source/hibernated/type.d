@@ -388,6 +388,11 @@ struct LazyCollection(T) {
     alias delegate_t = Object[] delegate();
     private T[] _value;
     private delegate_t _delegate;
+
+    /// The object whose method loads the collection, `null` when it is loaded: tells the session whose loader this is.
+    package(hibernated) const(void)* loaderContext() const {
+        return _delegate is null ? null : _delegate.ptr;
+    }
     
     T[] opCall() {
         return get();
