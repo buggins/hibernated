@@ -336,6 +336,11 @@ struct Lazy(T) {
         return get();
     }
 
+    /// The object whose method loads the value, `null` when it is loaded: tells the session whose loader this is.
+    package(hibernated) const(void)* loaderContext() const {
+        return _delegate is null ? null : _delegate.ptr;
+    }
+
     @property bool loaded() {
         return _delegate is null;
     }
@@ -343,13 +348,13 @@ struct Lazy(T) {
     T get() {
         //writeln("Lazy! opCall()");
         //writeln("Lazy! opCall() delegate " ~ (_delegate !is null ? "is not null" : "is null"));
-        if (_delegate !is null) {
-            //writeln("Lazy! opCall() Delegate is set! Calling it to get value");
-            T value = cast(T)_delegate();
-            //writeln("Lazy! opCall() delegate returned value " ~ value.classinfo.toString);
-            opAssign(value);
-        } else {
-            //writeln("Lazy! opCall() Returning value instantly");
+        // The query that loads the value may return the object with this reference, too, with another foreign key than
+        // before. The session then replaces the loader or sets the value: that one is current.
+        while (_delegate !is null) {
+            delegate_t loader = _delegate;
+            T value = cast(T) loader();
+            if (_delegate is loader)
+                opAssign(value);
         }
         return _value;
     }
