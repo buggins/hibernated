@@ -1,6 +1,6 @@
 module embeddedidtest;
 
-import std.algorithm : any;
+import std.algorithm : any, canFind;
 
 import hibernated.core;
 
@@ -24,6 +24,59 @@ class InvoiceId {
     override string toString() const @safe {
        return vendorNo ~ ":" ~ invoiceNo;
     }
+}
+
+// Keys that get no PRIMARY KEY clause (#169): one with a nullable part, and one too long for MySQL
+@Embeddable
+class VariantId {
+    string code;
+    @Null
+    string variant;
+}
+
+@Entity
+class VariantItem {
+    @EmbeddedId
+    VariantId id;
+    string text;
+}
+
+@Embeddable
+class LongId {
+    string a;
+    string b;
+    string c;
+    string d;
+}
+
+@Entity
+class LongItem {
+    @EmbeddedId
+    LongId id;
+    string text;
+}
+
+@Entity
+class Depot {
+    @Id
+    string depotNo;
+}
+
+@Embeddable
+class ParcelId {
+    string depotNo;
+    string parcelNo;
+}
+
+@Entity
+class Parcel {
+    // before the key: it defines the column depot_no, with a foreign key
+    @ManyToOne
+    @JoinColumn("depot_no")
+    @NotNull
+    Depot depot;
+    @EmbeddedId
+    ParcelId parcelId;
 }
 
 // The vendor of an invoice: its join column is also a column of the invoice's key.
@@ -68,10 +121,30 @@ class Shipment {
     string text;
 }
 
+// A composite key class with @Id on each field: accepted, an embeddable has no key of its own (#169).
+@Embeddable
+class SeatId {
+    @Id
+    long rowNo;
+    @Id
+    long seat;
+
+    bool opEquals(const SeatId o) const @safe {
+        return rowNo == o.rowNo && seat == o.seat;
+    }
+}
+
+@Entity
+class Seat {
+    @EmbeddedId
+    SeatId seatId;
+    string guest;
+}
+
 class EmbeddedIdTest : HibernateTest {
     override
     EntityMetaData buildSchema() {
-        return new SchemaInfoImpl!(Invoice, InvoiceId, Vendor, Shipment, ShipmentId);
+        return new SchemaInfoImpl!(Invoice, InvoiceId, Vendor, Shipment, ShipmentId, Seat, SeatId, VariantId, VariantItem, LongId, LongItem);
     }
 
     @Test("embeddedid.creation")
@@ -250,5 +323,91 @@ class EmbeddedIdTest : HibernateTest {
         k.shop = 2;
         loaded = sess.get!Shipment(k);
         assert(loaded !is null && loaded.text == "persisted");
+    }
+
+    @Test("embeddedid.id-on-key-fields")
+    void idOnKeyFieldsTest() {
+        Session sess = sessionFactory.openSession();
+        scope(exit) sess.close();
+
+        foreach (long row; 1 .. 3) {
+            Seat s = new Seat();
+            s.seatId = new SeatId();
+            s.seatId.rowNo = row;
+            s.seatId.seat = 5; // the same in both rows: it alone must not identify a row
+            s.guest = row == 1 ? "Ann" : "Bob";
+            sess.save(s);
+        }
+        sess.clear();
+        SeatId k = new SeatId();
+        k.rowNo = 1;
+        k.seat = 5;
+        Seat loaded = sess.get!Seat(k);
+        assert(loaded !is null && loaded.guest == "Ann");
+        sess.remove(loaded);
+        sess.clear();
+        assert(sess.get!Seat(k) is null);
+        k.rowNo = 2;
+        loaded = sess.get!Seat(k);
+        assert(loaded !is null && loaded.guest == "Bob"); // untouched by the remove
+
+        // the key columns are the table's primary key; ClickHouse has no unique keys
+        if (sessionFactory.getDBMetaData()["seat"].getCreateTableSQL().canFind("PRIMARY KEY")) {
+            sess.clear();
+            Seat again = new Seat();
+            again.seatId = k;
+            again.guest = "Eve";
+            bool refused;
+            try {
+                sess.save(again);
+            } catch (Exception e) {
+                refused = true;
+            }
+            assert(refused, "a second row with the same key was accepted");
+        }
+    }
+
+    @Test("embeddedid.no-primary-key")
+    void noPrimaryKeyTest() {
+        Session sess = sessionFactory.openSession();
+        scope(exit) sess.close();
+
+        VariantItem v = new VariantItem();
+        v.id = new VariantId();
+        v.id.code = "x"; // no variant: NULL
+        v.text = "plain";
+        sess.save(v);
+        LongItem l = new LongItem();
+        l.id = new LongId();
+        l.id.a = "a";
+        l.id.b = "b";
+        l.id.c = "c";
+        l.id.d = "d";
+        l.text = "long";
+        sess.save(l);
+        sess.clear();
+        assert(sess.get!LongItem(l.id).text == "long");
+        assert(sess.createQuery("FROM VariantItem").uniqueResult!VariantItem().id.variant is null);
+    }
+
+    // MySQL creates an index for a foreign key, unless the primary key starts with its column
+    version (USE_MYSQL)
+    @Test("embeddedid.drop-foreign-key-on-key-column")
+    void dropForeignKeyTest() {
+        DBInfo db = new DBInfo(buildDialect(), new SchemaInfoImpl!(Depot, ParcelId, Parcel));
+        DataSource ds = buildDataSource(connectionParams);
+        Connection conn = ds.getConnection();
+        scope(exit) conn.close();
+        db.updateDBSchema(conn, true, true);
+        assert(db["parcel"].getCreateTableSQL().canFind("PRIMARY KEY (depot_no, parcel_no)"));
+        string[] drops = db["parcel"].getDropIndexSQL();
+        assert(drops.length > 0);
+        {
+            Statement stmt = conn.createStatement();
+            scope(exit) stmt.close();
+            foreach (sql; db.getCreateIndexSQL() ~ drops)
+                stmt.executeUpdate(sql);
+        }
+        db.updateDBSchema(conn, true, false);
     }
 }

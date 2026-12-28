@@ -111,10 +111,20 @@ abstract class Dialect {
     /**
      * Text appended to CREATE TABLE statements, e.g. a table engine. Empty by default.
      * Params:
-     *   embeddedKeyColumns = the columns of an `@EmbeddedId`; such tables have no PRIMARY KEY clause.
+     *   embeddedKeyColumns = the columns of an `@EmbeddedId`, or null.
      */
     string getCreateTableSuffix(const string[] embeddedKeyColumns) {
         return "";
+    }
+
+    /**
+     * Whether CREATE TABLE gets a PRIMARY KEY clause with the columns of an `@EmbeddedId` (#169). A key with a
+     * nullable column never gets one.
+     * Params:
+     *   keyProperties = for each key column, the property its type comes from
+     */
+    bool embeddedIdPrimaryKey(const PropertyInfo[] keyProperties) {
+        return true;
     }
 
     /// Beginning of an UPDATE statement, up to the column assignments: "UPDATE <table> SET " by default.

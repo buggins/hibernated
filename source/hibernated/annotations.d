@@ -180,6 +180,7 @@ struct Column {
 
 /**
  * @Id or @Id() - mark simple property as primary key of entity.
+ * On a field of an @Embeddable class it has no effect: the key is the entity's @EmbeddedId property.
  */
 struct Id {
     immutable bool dummy;

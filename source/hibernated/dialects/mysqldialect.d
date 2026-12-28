@@ -108,6 +108,22 @@ class MySQLDialect : Dialect {
     ///The character specific to this dialect used to begin a quoted identifier.
     override char  openQuote() const { return '`'; }
 
+    /// Not for a key MySQL would refuse: with a BLOB or TEXT column, more than 16 columns, or longer than InnoDB's
+    /// 3072 bytes, counting 4 bytes (utf8mb4) per character.
+    override bool embeddedIdPrimaryKey(const PropertyInfo[] keyProperties) {
+        long bytes = 0;
+        foreach (pi; keyProperties) {
+            immutable SqlType sqlType = pi.columnType.getSqlType();
+            if (sqlType == SqlType.BLOB || sqlType == SqlType.CLOB || sqlType == SqlType.NCLOB)
+                return false;
+            if (auto text = cast(StringType) pi.columnType)
+                bytes += 4L * (text.length > 0 ? text.length : 255);
+            else
+                bytes += 8;
+        }
+        return keyProperties.length <= 16 && bytes <= 3072;
+    }
+
     // returns string like "BIGINT(20) NOT NULL" or "VARCHAR(255) NULL"
     override string getColumnTypeDefinition(const PropertyInfo pi, const PropertyInfo overrideTypeFrom = null) {
         immutable Type type = overrideTypeFrom !is null ? overrideTypeFrom.columnType : pi.columnType;

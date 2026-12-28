@@ -278,6 +278,108 @@ version(unittest) {
         string label;
     }
 
+    // a composite key class with @Id on each field: an embeddable has no key of its own (#169)
+    @Embeddable
+    static class IdFieldsKey {
+        @Id long a;
+        @Id long b;
+    }
+
+    @Entity
+    static class IdFieldsKeyTest {
+        @EmbeddedId IdFieldsKey key;
+        string name;
+    }
+
+    // a key with a string, one with a nullable column, one too long for MySQL, and one with a binary column
+    @Embeddable
+    static class TextKey {
+        string code;
+        int order;
+    }
+
+    @Entity
+    static class TextKeyTest {
+        string name;
+        @EmbeddedId TextKey key;
+    }
+
+    @Embeddable
+    static class NullableKey {
+        long a;
+        @Null string b;
+    }
+
+    @Entity
+    static class NullableKeyTest {
+        @EmbeddedId NullableKey key;
+    }
+
+    @Embeddable
+    static class LongKey {
+        string a;
+        string b;
+        string c;
+        string d;
+    }
+
+    @Entity
+    static class LongKeyTest {
+        @EmbeddedId LongKey key;
+    }
+
+    // a relation on the first key column, declared before the key: it defines the column and gets a foreign key
+    @Entity
+    static class KeyRelationTarget {
+        @Id string code;
+    }
+
+    @Entity
+    static class KeyRelationTest {
+        @ManyToOne @JoinColumn("code") @NotNull KeyRelationTarget target;
+        @EmbeddedId TextKey key;
+        @ManyToOne @JoinColumn("other_fk") KeyRelationTarget other;
+    }
+
+    // short enough for MySQL by the key's own lengths, but the relation makes the first column longer
+    @Embeddable
+    static class NearLimitKey {
+        @Column("a", 190) string a;
+        @Column("b", 190) string b;
+        @Column("c", 190) string c;
+        @Column("d", 190) string d;
+    }
+
+    @Entity
+    static class NearLimitTest {
+        @EmbeddedId NearLimitKey key;
+    }
+
+    @Entity
+    static class OverLimitTest {
+        @ManyToOne @JoinColumn("a") @NotNull KeyRelationTarget target;
+        @EmbeddedId NearLimitKey key;
+    }
+
+    @Embeddable
+    static class BinaryKey {
+        ubyte[] hash;
+        int no;
+    }
+
+    @Entity
+    static class BinaryKeyTest {
+        @EmbeddedId BinaryKey key;
+    }
+
+    // the same class as an ordinary embedded property
+    @Entity
+    static class IdFieldsPlainTest {
+        @Id @Generated long id;
+        @Embedded IdFieldsKey r;
+        string name;
+    }
+
     // two keys: rejected (#111). @Transient keeps them out of the schema of this whole module, which is built in a
     // module constructor; a unittest builds them through getEntityDef
     @Entity @Transient
@@ -813,6 +915,94 @@ unittest {
     k.shop = 2;
     loaded = sess.get!GeneratedKeyPartTest(k);
     assert(loaded !is null && loaded.text == "persisted");
+}
+
+unittest {
+    // the columns of an @EmbeddedId are the primary key, unless one is nullable or MySQL would refuse the key (#169)
+    import std.algorithm : canFind, endsWith;
+    EntityMetaData schema = new SchemaInfoImpl!(TextKey, TextKeyTest, BinaryKey, BinaryKeyTest, IdFieldsKey,
+            IdFieldsKeyTest, IdFieldsPlainTest, NullableKey, NullableKeyTest, LongKey, LongKeyTest,
+            KeyRelationTarget, KeyRelationTest, NearLimitKey, NearLimitTest, OverLimitTest);
+    DBInfo mysql = new DBInfo(new MySQLDialect(), schema);
+    assert(mysql["text_key_test"].getCreateTableSQL() == "CREATE TABLE text_key_test (name VARCHAR(255) NOT NULL, "
+            ~ "code VARCHAR(255) NOT NULL, `order` INT NOT NULL, PRIMARY KEY (code, `order`))");
+    assert(!mysql["binary_key_test"].getCreateTableSQL().canFind("PRIMARY KEY")); // no BLOB in a key
+    assert(!mysql["id_fields_plain_test"].getCreateTableSQL().canFind("(a, b)")); // embedded, not the key
+    assert(!mysql["nullable_key_test"].getCreateTableSQL().canFind("PRIMARY KEY"));
+    assert(!mysql["long_key_test"].getCreateTableSQL().canFind("PRIMARY KEY"));
+    assert(mysql["near_limit_test"].getCreateTableSQL().canFind("PRIMARY KEY (a, b, c, d)"));
+    assert(!mysql["over_limit_test"].getCreateTableSQL().canFind("PRIMARY KEY"), mysql["over_limit_test"].getCreateTableSQL());
+    // the primary key serves as the index of the relation on its first column: no index of its own to drop
+    auto drops = mysql["key_relation_test"].getDropIndexSQL();
+    assert(drops.length == 3 && !drops.canFind("DROP INDEX key_relation_test_code_index ON key_relation_test")
+            && drops.canFind("DROP INDEX key_relation_test_other_fk_index ON key_relation_test"), drops.to!string);
+    DBInfo pgsql = new DBInfo(new PGSQLDialect(), schema);
+    assert(!pgsql["nullable_key_test"].getCreateTableSQL().canFind("PRIMARY KEY"));
+    assert(pgsql["long_key_test"].getCreateTableSQL().canFind("PRIMARY KEY (a, b, c, d)"));
+    assert(pgsql["text_key_test"].getCreateTableSQL().endsWith("(name TEXT NOT NULL, code TEXT NOT NULL, \"order\" INT NOT NULL, "
+            ~ "PRIMARY KEY (code, \"order\"))"), pgsql["text_key_test"].getCreateTableSQL());
+    DBInfo sqlite = new DBInfo(new SQLiteDialect(), schema);
+    assert(sqlite["id_fields_key_test"].getCreateTableSQL().endsWith(", PRIMARY KEY (a, b))"));
+    version (USE_CLICKHOUSE) {
+        DBInfo clickhouse = new DBInfo(new ClickHouseDialect(), schema);
+        auto sql = clickhouse["text_key_test"].getCreateTableSQL();
+        assert(!sql.canFind("PRIMARY KEY") && sql.canFind("ORDER BY (code, `order`)"), sql);
+    }
+}
+
+unittest {
+    // @Id on several fields of an @EmbeddedId class is accepted, and the key is the whole object (#169)
+    EntityMetaData schema = new SchemaInfoImpl!(IdFieldsKey, IdFieldsKeyTest, IdFieldsPlainTest);
+    assert(schema["IdFieldsKeyTest"].getKeyProperty().propertyName == "key");
+    assert(schema["IdFieldsPlainTest"].getKeyProperty().propertyName == "id");
+    assert(!schema["IdFieldsKey"]["a"].key && !schema["IdFieldsKey"]["b"].key);
+    DataSource ds = getUnitTestDataSource();
+    if (ds is null)
+        return; // DB tests disabled
+    SessionFactory factory = new SessionFactoryImpl(schema, getUnitTestDialect(), ds);
+    scope(exit) factory.close();
+    {
+        Connection conn = ds.getConnection();
+        scope(exit) conn.close();
+        factory.getDBMetaData().updateDBSchema(conn, true, true);
+    }
+    Session sess = factory.openSession();
+    scope(exit) sess.close();
+    foreach (long a; 1 .. 3) {
+        auto e = new IdFieldsKeyTest();
+        e.key = new IdFieldsKey();
+        e.key.a = a;
+        e.key.b = 5; // the same in both rows: b alone must not identify a row
+        e.name = a == 1 ? "one" : "two";
+        sess.save(e);
+    }
+    sess.clear();
+    auto k = new IdFieldsKey();
+    k.a = 1;
+    k.b = 5;
+    auto loaded = sess.get!IdFieldsKeyTest(k);
+    assert(loaded !is null && loaded.name == "one");
+    loaded.name = "changed";
+    sess.update(loaded);
+    sess.clear();
+    k.a = 2;
+    loaded = sess.get!IdFieldsKeyTest(k);
+    assert(loaded !is null && loaded.name == "two"); // untouched by the update
+
+    // embedded, but not the key: its fields are ordinary columns, inserted and updated
+    auto p = new IdFieldsPlainTest();
+    p.r = new IdFieldsKey();
+    p.r.a = 1;
+    p.r.b = 2;
+    p.name = "plain";
+    sess.save(p);
+    p.r.b = 3;
+    p.name = "updated";
+    sess.update(p);
+    auto id = p.id;
+    sess.clear();
+    p = sess.get!IdFieldsPlainTest(id);
+    assert(p !is null && p.r.a == 1 && p.r.b == 3 && p.name == "updated");
 }
 
 unittest {
