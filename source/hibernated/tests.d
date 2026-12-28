@@ -592,6 +592,34 @@ unittest {
     assert(pgsql["role_users"].getCreateTableSQL() == "CREATE TABLE role_users (role_fk INT NOT NULL, user_fk BIGINT NOT NULL, PRIMARY KEY (role_fk, user_fk), UNIQUE (user_fk, role_fk))");
 }
 
+version (unittest) {
+    // tables that refer to each other (#174)
+    @Entity
+    static class CircularA {
+        @Id long id;
+        @ManyToOne CircularB b;
+    }
+
+    @Entity
+    static class CircularB {
+        @Id long id;
+        @ManyToOne CircularA a;
+    }
+}
+
+unittest {
+    // dropping tables that refer to each other (#174)
+    EntityMetaData schema = new SchemaInfoImpl!(CircularA, CircularB);
+    auto mysql = new DBInfo(new MySQLDialect(), schema).getDropTableSQL();
+    assert(mysql.length == 2 && mysql[0].startsWith("DROP TABLE IF EXISTS circular_"), mysql.to!string);
+    auto pgsql = new DBInfo(new PGSQLDialect(), schema).getDropTableSQL();
+    assert(pgsql.length == 1 && pgsql[0].canFind("circular_a") && pgsql[0].canFind(", "), pgsql.to!string);
+    auto sqlite = new DBInfo(new SQLiteDialect(), schema);
+    assert(sqlite.getDropTableSQL().length == 2);
+    assert(sqlite.getDropTableSQL(["circular_a"]) == ["DROP TABLE IF EXISTS circular_a"]);
+    assert(new DBInfo(new MySQLDialect(), schema).getDropTableSQL(["other"]).length == 0);
+}
+
 unittest {
     // Nullable properties set from a Variant: a null Variant makes them null (#117)
     EntityMetaData schema = new SchemaInfoImpl!(TypeTest);

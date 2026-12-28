@@ -83,6 +83,22 @@ abstract class Dialect {
         assert(columnNames.length == referencedFieldNames.length);
         return "ALTER TABLE " ~ quoteIfNeeded(tableName) ~ " ADD CONSTRAINT " ~ quoteIfNeeded(indexName) ~ " FOREIGN KEY " ~ createFieldListSQL(columnNames) ~ " REFERENCES " ~ quoteIfNeeded(referencedTableName) ~ createFieldListSQL(referencedFieldNames);
     }
+    /// Statements that drop tables whose foreign keys refer to each other, so that no order of single drops works.
+    /// By default one DROP TABLE for each: for databases without such foreign keys, or with
+    /// `getDropForeignKeysQuery`.
+    string[] getDropCircularTablesSQL(string[] tableNames) {
+        string[] res;
+        foreach (name; tableNames)
+            res ~= "DROP TABLE IF EXISTS " ~ quoteIfNeeded(name);
+        return res;
+    }
+
+    /// A query whose rows are statements that drop the existing foreign keys between the given tables, when that is
+    /// needed before `getDropCircularTablesSQL`; null by default.
+    string getDropForeignKeysQuery(string[] tableNames) {
+        return null;
+    }
+
     /// A query that returns a row if the table exists. This form is MySQL's (and MariaDB's); other dialects
     /// override it.
     ///
