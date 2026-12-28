@@ -394,6 +394,8 @@ class EmbeddedIdTest : HibernateTest {
     version (USE_MYSQL)
     @Test("embeddedid.drop-foreign-key-on-key-column")
     void dropForeignKeyTest() {
+        if (cast(MySQLDialect) buildDialect() is null)
+            return; // the "full" configuration defines USE_MYSQL, too, but runs on SQLite
         DBInfo db = new DBInfo(buildDialect(), new SchemaInfoImpl!(Depot, ParcelId, Parcel));
         DataSource ds = buildDataSource(connectionParams);
         Connection conn = ds.getConnection();

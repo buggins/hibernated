@@ -224,6 +224,14 @@ class PGSQLDialect : Dialect {
         }
     }
 
+    /// One statement: PostgreSQL drops the foreign keys between its tables with them.
+    override string[] getDropCircularTablesSQL(string[] tableNames) {
+        string names;
+        foreach (name; tableNames)
+            names ~= (names.length > 0 ? ", " : "") ~ quoteIfNeeded(name);
+        return ["DROP TABLE IF EXISTS " ~ names];
+    }
+
     override string getCheckTableExistsSQL(string tableName) {
         return "select relname from pg_class where relname = " ~ quoteSqlString(tableName) ~ " and relkind='r'";
     }

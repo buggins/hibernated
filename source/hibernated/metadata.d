@@ -3941,6 +3941,10 @@ class DBInfo {
     }
 
     /// drop and/or create tables and indexes in DB using specified connection
+    ///
+    /// Dropping isn't atomic: when a statement fails, e.g. because a table outside the schema refers to one of these,
+    /// tables dropped before it stay dropped, and on MySQL tables that refer to each other have lost the foreign keys
+    /// between them.
     void updateDBSchema(Connection conn, bool dropTables, bool createTables) {
         assert(dropTables || createTables);
         string[] existingTables = getExistingTables(conn);
@@ -3952,12 +3956,29 @@ class DBInfo {
         try {
             Statement stmt = conn.createStatement();
             scope(exit) stmt.close();
+            if (dropTables && hasCircularRefs)
+                batch = getDropExistingForeignKeysSQL(stmt, existingTables) ~ batch;
             foreach(sql; batch) {
                 stmt.executeUpdate(sql);
             }
         } catch (Exception e) {
             throw new HibernatedException(e);
         }
+    }
+
+    /// Statements that drop the foreign keys that exist between these tables, where the dialect needs that before
+    /// it can drop tables that refer to each other (#174). Which ones exist must be looked up: `updateDBSchema`
+    /// doesn't create them.
+    private string[] getDropExistingForeignKeysSQL(Statement stmt, string[] existingTables) {
+        string query = existingTables.length > 0 ? dialect.getDropForeignKeysQuery(existingTables) : null;
+        if (query is null)
+            return null;
+        string[] res;
+        ResultSet rs = stmt.executeQuery(query);
+        scope(exit) rs.close();
+        while (rs.next())
+            res ~= rs.getString(1);
+        return res;
     }
 
     string[] getExistingTables(Connection conn) {
@@ -3998,17 +4019,20 @@ class DBInfo {
         }
         return res;
     }
+    /// Statements that drop these tables, or those of them in `existingTables`. On MySQL they fail for tables that refer
+    /// to each other through foreign keys: those keys must be dropped first, which `updateDBSchema` does.
     string[] getDropTableSQL(string[] existingTables = null) {
         auto map = arrayToMap(existingTables);
         string[] res;
+        string[] names;
         foreach(table; tables) {
             if (existingTables is null || (table.tableName in map) !is null) {
-                if (hasCircularRefs)
-                    res ~= table.getDropIndexSQL();
                 res ~= table.getDropTableSQL();
+                names ~= table.tableName;
             }
         }
-        return res;
+        // no order of single drops works for tables that refer to each other (#174)
+        return hasCircularRefs && names.length > 0 ? dialect.getDropCircularTablesSQL(names) : res;
     }
     TableInfo opIndex(string tableName) {
         TableInfo ti = find(tableName);

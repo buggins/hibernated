@@ -124,6 +124,35 @@ class MySQLDialect : Dialect {
         return keyProperties.length <= 16 && bytes <= 3072;
     }
 
+    /// MySQL 5.7 and MariaDB refuse to drop a referenced table even when one statement drops all of them. Names are
+    /// compared by their bytes, in lower case where the server ignores case: its collation would also match a table
+    /// whose name differs only by an accent.
+    override string getDropForeignKeysQuery(string[] tableNames) {
+        import std.format : format;
+
+        string hex;
+        foreach (name; tableNames)
+            hex ~= (hex.length > 0 ? ", " : "") ~ format("X'%(%02X%)'", cast(const(ubyte)[]) name);
+        string sameName(string column) {
+            return "IF(@@lower_case_table_names <> 0, CAST(LOWER(" ~ column ~ ") AS BINARY) IN (" ~ lowerNames(tableNames)
+                ~ "), CAST(" ~ column ~ " AS BINARY) IN (" ~ hex ~ "))";
+        }
+        // the names come from the database and can be any: always quoted
+        return "SELECT DISTINCT CONCAT('ALTER TABLE `', REPLACE(TABLE_NAME, '`', '``'), '` DROP FOREIGN KEY `',"
+            ~ " REPLACE(CONSTRAINT_NAME, '`', '``'), '`') FROM information_schema.KEY_COLUMN_USAGE"
+            ~ " WHERE TABLE_SCHEMA = DATABASE() AND REFERENCED_TABLE_SCHEMA = DATABASE()"
+            ~ " AND " ~ sameName("TABLE_NAME") ~ " AND " ~ sameName("REFERENCED_TABLE_NAME");
+    }
+
+    private static string lowerNames(string[] tableNames) {
+        import std.format : format;
+
+        string res;
+        foreach (name; tableNames)
+            res ~= (res.length > 0 ? ", " : "") ~ format("CAST(LOWER(_utf8mb3 X'%(%02X%)') AS BINARY)", cast(const(ubyte)[]) name);
+        return res;
+    }
+
     // returns string like "BIGINT(20) NOT NULL" or "VARCHAR(255) NULL"
     override string getColumnTypeDefinition(const PropertyInfo pi, const PropertyInfo overrideTypeFrom = null) {
         immutable Type type = overrideTypeFrom !is null ? overrideTypeFrom.columnType : pi.columnType;

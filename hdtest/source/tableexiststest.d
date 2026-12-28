@@ -23,6 +23,24 @@ class TableExistsTarget {
     string name;
 }
 
+/// Two tables that refer to each other (#174)
+@Entity
+class Ring1 {
+    @Id
+    long id;
+    @ManyToOne
+    Ring2 next;
+}
+
+/// ditto
+@Entity
+class Ring2 {
+    @Id
+    long id;
+    @ManyToOne
+    Ring1 next;
+}
+
 /// The table-exists check matches the table name exactly: `_` in a name doesn't match other tables (#134).
 class TableExistsTest : HibernateTest {
     override EntityMetaData buildSchema() {
@@ -106,6 +124,55 @@ class TableExistsTest : HibernateTest {
             target.updateDBSchema(conn, false, true);
             assert(target.getExistingTables(conn) == ["hdt_a_b"], "hdt_a_b not found with NO_BACKSLASH_ESCAPES");
             target.updateDBSchema(conn, false, true); // finds it: no second CREATE TABLE
+        }
+    }
+
+    @Test("drop-tables.circular-references")
+    void dropCircularTest() {
+        DBInfo db = new DBInfo(buildDialect(), new SchemaInfoImpl!(Ring1, Ring2));
+        DataSource ds = buildDataSource(connectionParams);
+        Connection conn = ds.getConnection();
+        scope (exit)
+            conn.close();
+        db.updateDBSchema(conn, false, true);
+        db.updateDBSchema(conn, true, true); // without foreign keys, which updateDBSchema doesn't create
+        version (USE_SQLITE) {
+            // no ALTER TABLE ... ADD CONSTRAINT
+        } else {
+            Statement stmt = conn.createStatement();
+            scope (exit)
+                stmt.close();
+            foreach (sql; db.getCreateIndexSQL())
+                stmt.executeUpdate(sql);
+        }
+        db.updateDBSchema(conn, true, false);
+        assert(db.getExistingTables(conn).length == 0);
+
+        version (USE_MYSQL) {
+            if (cast(MySQLDialect) buildDialect() is null)
+                return; // the "full" configuration defines USE_MYSQL, too, but runs on SQLite
+            // a table outside the schema that refers to one of its tables: still refused, nothing is left dangling.
+            // Its name differs from ring2 only by an accent, which some collations ignore.
+            Statement stmt2 = conn.createStatement();
+            scope (exit)
+                stmt2.close();
+            db.updateDBSchema(conn, false, true);
+            stmt2.executeUpdate("CREATE TABLE `r\u00efng2` (ring_fk BIGINT, CONSTRAINT hdt_outside_fk"
+                    ~ " FOREIGN KEY (ring_fk) REFERENCES ring1 (id))");
+            bool refused;
+            try {
+                db.updateDBSchema(conn, true, false);
+            } catch (Exception e) {
+                refused = true;
+            }
+            stmt2.executeUpdate("DROP TABLE `r\u00efng2`");
+            assert(refused);
+            // foreign keys made by hand, with names that need quoting
+            db.updateDBSchema(conn, false, true); // the refused drop may have dropped one of the tables
+            stmt2.executeUpdate("ALTER TABLE ring1 ADD CONSTRAINT `fk-ring1``ring2` FOREIGN KEY (ring2_fk) REFERENCES ring2 (id)");
+            stmt2.executeUpdate("ALTER TABLE ring2 ADD CONSTRAINT `fk-ring2-ring1` FOREIGN KEY (ring1_fk) REFERENCES ring1 (id)");
+            db.updateDBSchema(conn, true, false);
+            assert(db.getExistingTables(conn).length == 0);
         }
     }
 }
