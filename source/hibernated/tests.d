@@ -1868,6 +1868,361 @@ unittest {
     assert(!e.flag); // NULL sets the default
 }
 
+version (unittest) {
+    // @ManyToMany arrays (#97): in both classes, and on one side only
+    @Entity
+    static class ArrayUser {
+        @Id long id;
+        int visits;
+        @ManyToMany ArrayRole[] roles;
+        @ManyToMany ArrayTag[] tags;
+    }
+
+    @Entity
+    static class ArrayRole {
+        @Id long id;
+        @ManyToMany ArrayUser[] users;
+    }
+
+    @Entity
+    static class ArrayTag {
+        @Id string name;
+    }
+}
+
+unittest {
+    // @ManyToMany arrays are loaded through the join table (#97, #45)
+    import std.algorithm : map;
+    import std.array : array;
+    import std.exception : assertThrown;
+    import std.range : iota;
+    EntityMetaData schema = new SchemaInfoImpl!(ArrayUser, ArrayRole, ArrayTag);
+    DataSource ds = getUnitTestDataSource();
+    if (ds is null)
+        return; // DB tests disabled
+    SessionFactory factory = new SessionFactoryImpl(schema, getUnitTestDialect(), ds);
+    scope(exit) factory.close();
+    {
+        Connection conn = ds.getConnection();
+        scope(exit) conn.close();
+        factory.getDBMetaData().updateDBSchema(conn, true, true);
+    }
+    {
+        Session sess = factory.openSession();
+        scope(exit) sess.close();
+        ArrayRole[] roles;
+        foreach (long id; 1 .. 4) {
+            auto r = new ArrayRole();
+            r.id = id;
+            sess.save(r);
+            roles ~= r;
+        }
+        auto tag = new ArrayTag();
+        tag.name = "it's";
+        sess.save(tag);
+        foreach (long id; 1 .. 1204) { // more owners than one statement gets as parameters
+            auto u = new ArrayUser();
+            u.id = id;
+            if (id != 3)
+                u.roles = id == 2 ? roles[0 .. 2] : roles[0 .. 1];
+            if (id == 2)
+                u.tags = [tag];
+            sess.save(u);
+        }
+    }
+    long[] roleIds(ArrayUser u) {
+        return u.roles.map!(r => r.id).array.sort.array;
+    }
+    {
+        Session sess = factory.openSession();
+        scope(exit) sess.close();
+        auto u = sess.createQuery("FROM ArrayUser WHERE id=:ID").setParameter("ID", 2L).uniqueResult!ArrayUser();
+        assert(roleIds(u) == [1, 2] && u.tags.length == 1 && u.tags[0].name == "it's");
+        // the other side is loaded, too, and refers to the same objects
+        foreach (r; u.roles)
+            assert(r.users.canFind!(x => x is u) && r.users.length == (r.id == 1 ? 1202 : 1));
+    }
+    {
+        Session sess = factory.openSession();
+        scope(exit) sess.close();
+        assert(sess.get!ArrayUser(3L).roles.length == 0);
+        auto all = sess.createQuery("FROM ArrayUser ORDER BY id").list!ArrayUser();
+        assert(all.length == 1203 && roleIds(all[1]) == [1, 2] && all[2].roles.length == 0);
+        assert(iota(3, 1203).all!(i => roleIds(all[i]) == [1]));
+        assert(sess.get!ArrayRole(3L).users.length == 0);
+        // a loaded array can be changed and saved
+        all[1].roles = all[1].roles.filter!(r => r.id == 2).array;
+        sess.update(all[1]);
+    }
+    void execute(string sql) {
+        Connection conn = ds.getConnection();
+        scope(exit) conn.close();
+        Statement stmt = conn.createStatement();
+        scope(exit) stmt.close();
+        stmt.executeUpdate(sql);
+    }
+    {
+        Session sess = factory.openSession();
+        scope(exit) sess.close();
+        ArrayUser u = sess.get!ArrayUser(2L);
+        assert(roleIds(u) == [2]);
+        // a query that returns the object again keeps a change of the array
+        u.roles = [sess.get!ArrayRole(1L), sess.get!ArrayRole(3L)];
+        assert(sess.createQuery("FROM ArrayUser WHERE id=2").uniqueResult!ArrayUser() is u);
+        assert(roleIds(u) == [1, 3]);
+        sess.update(u);
+    }
+    {
+        execute("DELETE FROM array_role_array_users WHERE array_user_fk=2");
+        Session sess = factory.openSession();
+        scope(exit) sess.close();
+        assert(sess.get!ArrayUser(2L).roles.length == 0);
+        // more objects than one statement loads
+        assert(sess.get!ArrayRole(1L).users.length == 1201);
+    }
+    {
+        // when loading an array fails, the session forgets the object: the next query loads all of it
+        Session sess = factory.openSession();
+        scope(exit) sess.close();
+        void rename(string from, string to) {
+            sess.doWork((Connection conn) {
+                Statement stmt = conn.createStatement();
+                scope(exit) stmt.close();
+                stmt.executeUpdate("ALTER TABLE " ~ from ~ " RENAME TO " ~ to);
+            });
+        }
+        rename("array_role_array_users", "links_away");
+        assertThrown!Exception(sess.get!ArrayUser(4L));
+        rename("links_away", "array_role_array_users");
+        assert(roleIds(sess.get!ArrayUser(4L)) == [1]);
+    }
+}
+
+version (unittest) {
+    // @ManyToMany arrays on both sides, an array and a lazy collection, arrays behind a reference
+    @Entity
+    static class ArrayNode {
+        @Id long id;
+        int weight;
+        @ManyToMany ArrayLink[] links;
+        @ManyToMany ArrayGroup[] groups;
+    }
+
+    @Entity
+    static class ArrayLink {
+        @Id long id;
+        @ManyToMany ArrayNode[] nodes;
+    }
+
+    @Entity
+    static class ArrayGroup {
+        @Id long id;
+        @ManyToMany LazyCollection!ArrayNode nodes;
+    }
+
+    @Entity
+    static class ArrayRef {
+        @Id long id;
+        @ManyToOne ArrayNode node;
+    }
+}
+
+unittest {
+    // @ManyToMany arrays: what `update` writes, and loads that fail (#97)
+    import std.algorithm : map;
+    import std.array : array;
+    import std.exception : assertThrown;
+    EntityMetaData schema = new SchemaInfoImpl!(ArrayNode, ArrayLink, ArrayGroup, ArrayRef);
+    DataSource ds = getUnitTestDataSource();
+    if (ds is null)
+        return; // DB tests disabled
+    SessionFactory factory = new SessionFactoryImpl(schema, getUnitTestDialect(), ds);
+    scope(exit) factory.close();
+    {
+        Connection conn = ds.getConnection();
+        scope(exit) conn.close();
+        factory.getDBMetaData().updateDBSchema(conn, true, true);
+    }
+    void execute(Session sess, string sql) {
+        sess.doWork((Connection conn) {
+            Statement stmt = conn.createStatement();
+            scope(exit) stmt.close();
+            stmt.executeUpdate(sql);
+        });
+    }
+    long[] linksOf(ArrayNode n) {
+        return n.links.map!(x => x.id).array.sort.array;
+    }
+    long[] groupsOf(ArrayNode n) {
+        return n.groups.map!(x => x.id).array.sort.array;
+    }
+    // node 1 has the links 2 and 3, node 2 has link 2; both are in group 1; reference 1 is to node 1
+    void run(void delegate(Session) test) {
+        Session sess = factory.openSession();
+        scope(exit) sess.close();
+        foreach (table; ["array_link_array_nodes", "array_group_array_nodes", "array_node", "array_link", "array_group", "array_ref"])
+            execute(sess, "DELETE FROM " ~ table);
+        execute(sess, "INSERT INTO array_node (id, weight) VALUES (1, 0), (2, 0), (3, 0), (4, 0)");
+        execute(sess, "INSERT INTO array_link (id) VALUES (1), (2), (3), (4)");
+        execute(sess, "INSERT INTO array_group (id) VALUES (1), (2)");
+        execute(sess, "INSERT INTO array_ref (id, array_node_fk) VALUES (1, 1)");
+        execute(sess, "INSERT INTO array_link_array_nodes (array_node_fk, array_link_fk) VALUES (1, 2), (1, 3), (2, 2)");
+        execute(sess, "INSERT INTO array_group_array_nodes (array_group_fk, array_node_fk) VALUES (1, 1), (1, 2)");
+        test(sess);
+    }
+    long[] stored(Session sess, long node) {
+        long[] res;
+        sess.doWork((Connection conn) {
+            Statement stmt = conn.createStatement();
+            scope(exit) stmt.close();
+            ResultSet rs = stmt.executeQuery("SELECT array_link_fk FROM array_link_array_nodes WHERE array_node_fk=" ~ to!string(node) ~ " ORDER BY 1");
+            scope(exit) rs.close();
+            while (rs.next())
+                res ~= rs.getLong(1);
+        });
+        return res;
+    }
+    run((sess) {
+        auto n = sess.get!ArrayRef(1L).node; // arrays of a referenced object
+        assert(linksOf(n) == [2, 3] && groupsOf(n) == [1]);
+        assert(n.links.all!(l => l.nodes.length == (l.id == 2 ? 2 : 1) && l.nodes.canFind!(x => x is n)));
+        assert(sess.get!ArrayNode(2L).groups[0] is n.groups[0]);
+        assert(n.groups[0].nodes.get().length == 2); // the lazy side of the same relation
+    });
+    run((sess) {
+        // only the changes are written: a link added elsewhere stays, one removed elsewhere isn't added again (#190)
+        auto n = sess.get!ArrayNode(1L);
+        execute(sess, "INSERT INTO array_link_array_nodes (array_node_fk, array_link_fk) VALUES (1, 4)");
+        execute(sess, "DELETE FROM array_link_array_nodes WHERE array_node_fk=1 AND array_link_fk=3");
+        sess.update(n);
+        assert(stored(sess, 1) == [2, 4]);
+        n.links = n.links.filter!(x => x.id != 2).array ~ sess.get!ArrayLink(1L);
+        sess.update(n);
+        assert(stored(sess, 1) == [1, 4]);
+        n.links[0 .. $] = sess.get!ArrayLink(2L); // changed in place
+        sess.update(n);
+        assert(stored(sess, 1) == [2, 4]);
+        n.links = null;
+        sess.update(n);
+        assert(stored(sess, 1) == [4]);
+    });
+    run((sess) {
+        // another object for a row that the session knows: it can be saved, too
+        auto n = sess.get!ArrayNode(1L);
+        auto copy = new ArrayNode();
+        sess.load(copy, 1L);
+        assert(linksOf(copy) == [2, 3]);
+        copy.links = copy.links.filter!(x => x.id == 2).array;
+        assert(linksOf(n) == [2, 3]);
+        execute(sess, "INSERT INTO array_link_array_nodes (array_node_fk, array_link_fk) VALUES (1, 4)");
+        sess.update(copy);
+        assert(stored(sess, 1) == [2, 4]);
+    });
+    run((sess) {
+        // after a rollback, the objects are read again
+        auto tx = sess.beginTransaction();
+        auto n = sess.get!ArrayNode(1L);
+        n.links = null;
+        sess.update(n);
+        tx.rollback();
+        assert(linksOf(sess.get!ArrayNode(1L)) == [2, 3]);
+    });
+    run((sess) {
+        // Reading the links of a node fails after the node was read: the session keeps no object without its links
+        execute(sess, "ALTER TABLE array_link_array_nodes RENAME TO links_away");
+        auto own = new ArrayNode();
+        assertThrown!Exception(sess.load(own, 1L));
+        assertThrown!Exception(sess.get!ArrayRef(1L));
+        execute(sess, "ALTER TABLE links_away RENAME TO array_link_array_nodes");
+        own.id = 1;
+        sess.update(own); // its arrays are empty because they weren't loaded
+        assert(stored(sess, 1) == [2, 3]);
+        auto n = sess.get!ArrayRef(1L).node;
+        assert(n !is own && linksOf(n) == [2, 3] && groupsOf(n) == [1]);
+        assert(sess.get!ArrayGroup(1L).nodes.get().canFind!(x => x is n));
+        // assigned links replace the stored ones
+        own.links = [sess.get!ArrayLink(1L)];
+        sess.update(own);
+        assert(stored(sess, 1) == [1]);
+        // the session can load it into the same object after all
+        sess.clear();
+        sess.load(own, 1L);
+        assert(linksOf(own) == [1] && own.links[0].nodes[0] is own && groupsOf(own) == [1]);
+    });
+    run((sess) {
+        // The failure comes later, for the nodes of the links in the array: objects whose arrays were loaded already refer to
+        // objects that weren't, so they are forgotten, too. The ones loaded before stay.
+        auto known = sess.get!ArrayGroup(2L);
+        execute(sess, "ALTER TABLE array_group RENAME TO group_away");
+        assertThrown!Exception(sess.get!ArrayNode(1L));
+        execute(sess, "ALTER TABLE group_away RENAME TO array_group");
+        auto n = sess.get!ArrayNode(1L);
+        assert(linksOf(n) == [2, 3] && groupsOf(n) == [1]);
+        assert(n.links.all!(l => l.nodes.length == (l.id == 2 ? 2 : 1)));
+        assert(groupsOf(sess.get!ArrayNode(2L)) == [1]);
+        assert(sess.get!ArrayGroup(2L) is known);
+    });
+    run((sess) {
+        // loading another row into the same object fails: `update` doesn't write the links of the row before
+        auto n = new ArrayNode();
+        sess.load(n, 1L);
+        sess.clear();
+        execute(sess, "ALTER TABLE array_link_array_nodes RENAME TO links_away");
+        assertThrown!Exception(sess.load(n, 2L));
+        execute(sess, "ALTER TABLE links_away RENAME TO array_link_array_nodes");
+        assert(n.id == 2 && n.links.length == 0);
+        sess.update(n);
+        assert(stored(sess, 2) == [2] && stored(sess, 1) == [2, 3]);
+    });
+    run((sess) {
+        // two objects for one row don't share their arrays
+        auto n = sess.get!ArrayNode(1L);
+        auto copy = new ArrayNode();
+        sess.load(copy, 1L);
+        copy.links[0 .. $] = sess.get!ArrayLink(4L);
+        assert(linksOf(n) == [2, 3]);
+        sess.update(n);
+        assert(stored(sess, 1) == [2, 3]);
+        sess.update(copy);
+        assert(stored(sess, 1) == [4]);
+        // nor does a lazy collection that is loaded
+        auto g = sess.get!ArrayGroup(1L);
+        assert(g.nodes.get().length == 2);
+        // (a query resets the collection of an object that the session knows, so it's loaded again for the copy)
+        auto groupCopy = new ArrayGroup();
+        sess.load(groupCopy, 1L);
+        groupCopy.nodes.get()[0 .. $] = sess.get!ArrayNode(3L);
+        assert(g.nodes.get().length == 2 && g.nodes.get().all!(x => x.id != 3));
+    });
+    run((sess) {
+        // a long chain is loaded without deep recursion
+        enum count = 3000;
+        execute(sess, "INSERT INTO array_node (id, weight) WITH RECURSIVE c(i) AS (SELECT 1001 UNION ALL SELECT i+1 FROM c WHERE i < "
+                ~ to!string(1000 + count) ~ ") SELECT i, 0 FROM c");
+        execute(sess, "INSERT INTO array_link (id) SELECT id FROM array_node WHERE id > 1000");
+        foreach (step; ["0", "1"]) // node n has the links n and n+1
+            execute(sess, "INSERT INTO array_link_array_nodes (array_node_fk, array_link_fk) SELECT id, id + " ~ step
+                    ~ " FROM array_node WHERE id > 1000 AND id + " ~ step ~ " <= " ~ to!string(1000 + count));
+        size_t length;
+        // on a stack that recursion would overflow
+        import core.thread : Fiber;
+        auto fiber = new Fiber({
+            ArrayNode n = sess.get!ArrayNode(1001L);
+            while (n !is null) {
+                length++;
+                ArrayNode next;
+                foreach (l; n.links)
+                    foreach (other; l.nodes)
+                        if (other.id == n.id + 1)
+                            next = other;
+                n = next;
+            }
+        }, 1024 * 1024);
+        fiber.call();
+        assert(fiber.state == Fiber.State.TERM && length == count);
+    });
+}
+
 unittest {
     // join-table statements bind the keys as parameters; HQL key literals write dates in ISO form (#122)
     import hibernated.dialects.mysqldialect : MySQLDialect;

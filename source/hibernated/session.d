@@ -507,6 +507,7 @@ class SessionImpl : Session {
         LazyCollectionLoader loader; // set when the session made the collection lazy; the links aren't known then
         string ownerKey; // the keyText of the object's key: the links belong to that row
         Variant[string] keys; // of the other objects, by keyText
+        bool pending; // an array that a query is to load; stays set when that fails, the links aren't known then
     }
 
     private void setKnownLinks(const PropertyInfo p, Object obj, Links links) {
@@ -554,8 +555,8 @@ class SessionImpl : Session {
             && links.ownerKey == keyText(id);
     }
 
-    /// After all properties were copied from `from` to `to`, another object for the same row: `to`'s collections get
-    /// loaders and known links of their own.
+    /// After all properties were copied from `from` to `to`, another object for the same row: `to`'s `@ManyToMany`
+    /// collections get loaders, arrays and known links of their own.
     private void copyKnownLinks(const EntityInfo info, Object to, Object from) {
         if (to is from)
             return;
@@ -564,10 +565,14 @@ class SessionImpl : Session {
             if (!p.manyToMany)
                 continue;
             Links* links = getKnownLinks(p, from);
-            if (isUntouched(p, from, id))
+            if (isUntouched(p, from, id)) {
                 setLazyCollection(p, to, id);
-            else if (links !is null && links.loader is null)
-                setKnownLinks(p, to, Links(null, links.ownerKey, links.keys.dup));
+                continue;
+            }
+            if (p.isLoadedFunc is null || p.isLoadedFunc(from))
+                p.setCollectionFunc(to, p.getCollectionFunc(from).dup);
+            if (links !is null && links.loader is null)
+                setKnownLinks(p, to, Links(null, links.ownerKey, links.keys.dup, links.pending));
             else
                 forgetKnownLinks(p, to);
         }
@@ -577,6 +582,66 @@ class SessionImpl : Session {
     private void clearCache() nothrow {
         cache = null;
         knownLinks = null;
+    }
+
+    // While a query loads objects, with the queries it runs for their relations:
+    private int loadDepth; // the number of queries that are loading, one inside the other
+    private PropertyLoadMap arraysToLoad; // the `@ManyToMany` arrays of the objects read so far
+    private LoadedObject[] loadedObjects; // the ones added to the cache
+
+    private static struct LoadedObject {
+        string entityName;
+        Variant key;
+        Object obj;
+    }
+
+    /// A query starts to load objects; `endLoading` must follow. Returns whether it's the outermost one, which loads
+    /// the arrays.
+    package bool startLoading() {
+        if (loadDepth++ > 0)
+            return false;
+        arraysToLoad = new PropertyLoadMap();
+        loadedObjects = null;
+        return true;
+    }
+
+    package void endLoading() {
+        if (--loadDepth == 0) {
+            arraysToLoad = null;
+            loadedObjects = null;
+        }
+    }
+
+    /// The outermost query failed: later queries must not find objects in the cache whose relations are missing.
+    package void forgetLoadedObjects() {
+        foreach (loaded; loadedObjects) {
+            EntityCache entities = getCache(loaded.entityName);
+            if (entities.peek(normalize(loaded.key)) is loaded.obj)
+                entities.items.remove(normalize(loaded.key));
+        }
+    }
+
+    /// A query read `obj`, which wasn't in the cache: adds it, and schedules its `@ManyToMany` arrays to be loaded.
+    package void addLoadedObject(const EntityInfo info, Variant key, Object obj) {
+        putToCache(info.name, key, obj);
+        loadedObjects ~= LoadedObject(info.name, key, obj);
+        foreach (p; info) {
+            if (p.manyToMany && !p.lazyLoad) {
+                Variant id = info.getKey(obj);
+                p.setCollectionFunc(obj, null); // an object that the caller reuses may hold another row's array
+                setKnownLinks(p, obj, Links(null, keyText(id), null, true));
+                arraysToLoad.add(p, id, obj);
+            }
+        }
+    }
+
+    /// The arrays scheduled since the last call, `null` if there are none
+    package PropertyLoadMap takeArraysToLoad() {
+        if (arraysToLoad.length == 0)
+            return null;
+        PropertyLoadMap res = arraysToLoad;
+        arraysToLoad = new PropertyLoadMap();
+        return res;
     }
 
     private SessionAccessor _accessor;
@@ -917,7 +982,10 @@ class SessionImpl : Session {
             return; // not loaded, so not changed
         Variant[string] newKeys = keysByText(p.getCollectionIds(obj)); // may load the collection
         Links* known = getKnownLinks(p, obj);
-        if (known !is null && known.loader is null && known.ownerKey == keyText(thisId)) {
+        const bool sameRow = known !is null && known.ownerKey == keyText(thisId);
+        if (sameRow && known.pending && newKeys.length == 0)
+            return; // an array that couldn't be loaded: it isn't empty because the links were removed
+        if (sameRow && known.loader is null && !known.pending) {
             // Only what changed since the session read or wrote the links: others may have been added meanwhile,
             // through the other side of the relation or by another session, and stay (#190).
             Variant[] keysToDelete = missingKeys(known.keys, newKeys);
@@ -1419,7 +1487,12 @@ class QueryImpl : Query
 
 	/// Prepares the query's SQL, with the query timeout, as the statement `Session.cancelQuery()` cancels.
 	private PreparedStatement prepare() {
-		PreparedStatement stmt = sess.prepareStatement(query.sql);
+		return prepare(query.sql);
+	}
+
+	/// ditto, for another statement that belongs to the query
+	private PreparedStatement prepare(string sql) {
+		PreparedStatement stmt = sess.prepareStatement(sql);
 		if (timeout > 0) {
 			scope(failure) sess.closeStatement(stmt);
 			stmt.setQueryTimeout(timeout);
@@ -1479,7 +1552,7 @@ class QueryImpl : Query
                     row = (objectContainer !is null && i == 0) ? objectContainer : from.entity.createEntity();
                     //trace("reading all columns");
                     sess.metaData.readAllColumns(row, r, from.startColumn);
-                    sess.putToCache(from.entity.name, key, row);
+                    sess.addLoadedObject(from.entity, key, row);
                 } else if (objectContainer !is null) {
                     //trace("copying all properties to existing container");
                     from.entity.copyAllProperties(objectContainer, row);
@@ -1541,7 +1614,7 @@ class QueryImpl : Query
                         // lazy load
                         trace("creating lazy loader for " ~ from.pathString ~ "." ~ pi.propertyName ~ " by FK " ~ id.toString);
                         sess.setLazyCollection(pi, relations[i], id);
-                    } else {
+                    } else if (pi.oneToMany) { // for @ManyToMany see addLoadedObject: a cached object keeps its array
                         // delayed load
                         trace("Relation " ~ from.pathString ~ "." ~ pi.propertyName ~ " will be loaded later by FK " ~ id.toString);
                         loadMap.add(pi, id, relations[i]); // to load later
@@ -1556,6 +1629,79 @@ class QueryImpl : Query
 	override Object[] listObjects() {
         return listObjects(null);
 	}
+
+    /// Loads the `@ManyToMany` arrays of the objects read by this query and by those for their relations. The objects
+    /// in the arrays may have arrays, too: these are loaded next, not recursively, as links can form long chains.
+    private void loadArrays() {
+        while (PropertyLoadMap arrays = sess.takeArraysToLoad()) {
+            foreach (pi; arrays.keys)
+                loadArrays(pi, arrays[pi]);
+        }
+    }
+
+    /// Loads the `@ManyToMany` array `pi` of the objects in `map` through the join table (#97). The property may exist
+    /// on one side only, so the other entity can't be queried by it.
+    private void loadArrays(const PropertyInfo pi, PropertyLoadItem map) {
+        import std.range : chunks;
+        enum maxKeys = 500; // in one statement: databases limit the number of parameters and the length
+
+        // Keys are compared by their text: the ones read back may have another type than the entity's key.
+        Object[][string] owners;
+        Variant[] ownerKeys;
+        foreach (ref item; map.map) {
+            Variant key = pi.entity.getKey(item.list[0]); // the map's own keys are normalized: dates are text there
+            owners[keyText(key)] ~= item.list;
+            ownerKeys ~= key;
+        }
+        string[][string] links; // the keys of the other side by the owner's key
+        bool[string][string] found; // the same: ClickHouse may hold a link twice
+        Variant[string] otherKeys;
+        foreach (keys; ownerKeys.chunks(maxKeys)) {
+            PreparedStatement stmt = prepare(pi.joinTable.getLinksSelectSQL(sess.dialect, keys.length));
+            scope(exit) sess.closeStatement(stmt);
+            foreach (i, key; keys)
+                stmt.setVariant(cast(int) i + 1, key);
+            ResultSet rs = stmt.executeQuery();
+            scope(exit) rs.close();
+            while (rs.next()) {
+                string ownerText = keyText(rs.getVariant(1));
+                Variant otherKey = rs.getVariant(2);
+                string otherText = keyText(otherKey);
+                if (ownerText in found && otherText in found[ownerText])
+                    continue;
+                found[ownerText][otherText] = true;
+                links[ownerText] ~= otherText;
+                otherKeys[otherText] = otherKey;
+            }
+        }
+
+        const other = pi.referencedEntity;
+        Variant[] unknownKeys;
+        Object[] list = sess.lookupCache(other.name, otherKeys.values, unknownKeys);
+        foreach (keys; unknownKeys.chunks(maxKeys)) {
+            QueryImpl q = cast(QueryImpl) sess.createQuery("FROM " ~ other.name ~ " WHERE "
+                    ~ other.keyProperty.propertyName ~ " IN (" ~ createCommaSeparatedKeyList(keys) ~ ")");
+            q.timeout = timeout;
+            list ~= q.listObjects(null);
+        }
+        Object[string] others;
+        foreach (obj; list)
+            others[keyText(other.getKey(obj))] = obj;
+        foreach (ownerText, ownerList; owners) {
+            foreach (owner; ownerList) {
+                Object[] objects; // each owner gets its own array and may change it
+                Variant[] keys;
+                foreach (otherText; links.get(ownerText, null)) {
+                    if (auto obj = otherText in others) {
+                        objects ~= *obj;
+                        keys ~= other.getKey(*obj);
+                    }
+                }
+                pi.setCollectionFunc(owner, objects);
+                sess.setKnownLinks(pi, owner, pi.entity.getKey(owner), keys);
+            }
+        }
+    }
 
     private void delayedLoadRelations(PropertyLoadMap loadMap) {
         loadMap = new PropertyLoadMap(loadMap);
@@ -1601,7 +1747,7 @@ class QueryImpl : Query
                 } else {
                     assert(false, "Delayed loader for non-join column is not yet implemented for OneToOne and ManyToOne");
                 }
-            } else if (pi.oneToMany || pi.manyToMany) {
+            } else if (pi.oneToMany) {
                 // The referenced property has a column referring back to this entity.
                 string hql = "FROM " ~ pi.referencedEntity.name ~ " WHERE " ~ pi.referencedPropertyName ~ "." ~ pi.entity.keyProperty.propertyName ~ " IN (" ~ keys ~ ")";
                 trace("delayedLoadRelations: loading " ~ pi.propertyName ~ " HQL: " ~ hql);
@@ -1658,8 +1804,11 @@ class QueryImpl : Query
         params.checkAllParametersSet();
         sess.checkClosed();
 
-        Object[] res;
+        const bool outermost = sess.startLoading();
+        scope(exit) sess.endLoading();
+        scope(failure) if (outermost) sess.forgetLoadedObjects();
 
+        Object[] res;
 
         trace("SQL: " ~ query.sql);
         PreparedStatement stmt = prepare();
@@ -1681,6 +1830,8 @@ class QueryImpl : Query
             trace("relation properties scheduled for load: loadMap.length == " ~ to!string(loadMap.length));
             delayedLoadRelations(loadMap);
         }
+        if (outermost)
+            loadArrays();
         trace("Exiting listObjects " ~ query.hql);
         return res.length > 0 ? res : null;
     }
