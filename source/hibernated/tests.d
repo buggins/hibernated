@@ -312,6 +312,28 @@ version(unittest) {
         string text;
     }
 
+    // generators of floating point properties: NaN, their default, isn't a set value (#170)
+    @Entity
+    static class GeneratedFloatTest {
+        @Id long id;
+        @Generator("1.5")
+        double rate;
+        @Generator("2.5f")
+        float factor;
+        @Generator("3.5")
+        Nullable!double extra;
+        @Generated
+        double score;
+    }
+
+    // a floating point key with a generator
+    @Entity
+    static class GeneratedFloatKeyTest {
+        @Id @Generator("4.5")
+        double id;
+        string name;
+    }
+
     // a generator that returns no value (#118)
     @Entity
     static class EmptyGeneratorTest {
@@ -589,6 +611,57 @@ unittest {
         assert(ex.msg == "The key generator returned no key for EmptyGeneratorTest", ex.msg);
     }
     assert(e.id is null);
+}
+
+unittest {
+    // the generators of float and double properties run for NaN, the default, and for 0 (#170)
+    EntityMetaData schema = new SchemaInfoImpl!(GeneratedFloatTest, GeneratedFloatKeyTest);
+    // a Nullable is unset when empty: a NaN in it was put there; and update writes a NaN of a @Generated column
+    auto nan = new GeneratedFloatTest();
+    auto info = schema["GeneratedFloatTest"];
+    assert(!info["extra"].isSetFunc(nan));
+    nan.extra = double.nan;
+    assert(info["extra"].isSetFunc(nan) && info["score"].isSetFunc(nan));
+    assert(!info["rate"].isSetFunc(nan) && !info["factor"].isSetFunc(nan));
+    DataSource ds = getUnitTestDataSource();
+    if (ds is null)
+        return; // DB tests disabled
+    SessionFactory factory = new SessionFactoryImpl(schema, getUnitTestDialect(), ds);
+    scope(exit) factory.close();
+    {
+        Connection conn = ds.getConnection();
+        scope(exit) conn.close();
+        factory.getDBMetaData().updateDBSchema(conn, true, true);
+    }
+    Session sess = factory.openSession();
+    scope(exit) sess.close();
+    auto unset = new GeneratedFloatTest();
+    unset.id = 1;
+    unset.score = 1;
+    sess.save(unset);
+    assert(unset.rate == 1.5 && unset.factor == 2.5f && unset.extra.get == 3.5);
+    auto zero = new GeneratedFloatTest();
+    zero.id = 3;
+    zero.score = 1;
+    zero.rate = 0;
+    zero.factor = 0;
+    sess.save(zero);
+    assert(zero.rate == 1.5 && zero.factor == 2.5f);
+    auto given = new GeneratedFloatTest();
+    given.id = 2;
+    given.score = 1;
+    given.rate = -0.25; // negative values are set, too
+    given.factor = 0.5f;
+    sess.save(given);
+    sess.clear();
+    auto loaded = sess.get!GeneratedFloatTest(1);
+    assert(loaded !is null && loaded.rate == 1.5 && loaded.factor == 2.5f);
+    loaded = sess.get!GeneratedFloatTest(2);
+    assert(loaded !is null && loaded.rate == -0.25 && loaded.factor == 0.5f);
+    auto k = new GeneratedFloatKeyTest();
+    k.name = "key";
+    sess.save(k);
+    assert(k.id == 4.5);
 }
 
 unittest {
