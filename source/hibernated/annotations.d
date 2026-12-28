@@ -188,6 +188,7 @@ struct Id {
 
 /**
  * @Generated or @Generated() - mark simple property as column as server generated value (e.g. AUTO INCREMENT field)
+ * In an @EmbeddedId class such a field must be set by the caller: the generated value would not be read back.
  */
 struct Generated {
     immutable bool dummy;

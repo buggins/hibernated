@@ -728,6 +728,111 @@ unittest {
     assert(e.id is null);
 }
 
+version (unittest) {
+    // @Generated fields in embedded objects (#172)
+    @Embeddable
+    static class GeneratedPart {
+        @Generated long no;
+        string text;
+    }
+
+    @Entity
+    static class GeneratedPartTest {
+        @Id long id;
+        @Embedded GeneratedPart part;
+    }
+
+    @Embeddable
+    static class GeneratedOnly {
+        @Generated long no;
+    }
+
+    @Entity
+    static class GeneratedOnlyTest {
+        @Id long id;
+        string name;
+        @Embedded("p") GeneratedOnly part;
+        @Embedded("q") GeneratedOnly nothing;
+    }
+
+    @Embeddable
+    static class GeneratedPartKey {
+        @Id @Generated long a;
+        @Id long b;
+    }
+
+    @Entity
+    static class GeneratedPartKeyTest {
+        @EmbeddedId GeneratedPartKey key;
+        string name;
+    }
+}
+
+unittest {
+    // unset @Generated fields of embedded objects are left out of inserts and updates, set ones are written (#172)
+    EntityMetaData schema = new SchemaInfoImpl!(GeneratedPart, GeneratedPartTest, GeneratedOnly, GeneratedOnlyTest,
+            GeneratedPartKey, GeneratedPartKeyTest);
+    DataSource ds = getUnitTestDataSource();
+    if (ds is null)
+        return; // DB tests disabled
+    SessionFactory factory = new SessionFactoryImpl(schema, getUnitTestDialect(), ds);
+    scope(exit) factory.close();
+    {
+        Connection conn = ds.getConnection();
+        scope(exit) conn.close();
+        factory.getDBMetaData().updateDBSchema(conn, true, true);
+    }
+    Session sess = factory.openSession();
+    scope(exit) sess.close();
+    auto e = new GeneratedPartTest();
+    e.id = 1;
+    e.part = new GeneratedPart();
+    e.part.text = "unset";
+    sess.save(e);
+    e.part.text = "updated";
+    sess.update(e);
+    e = new GeneratedPartTest();
+    e.id = 2;
+    e.part = new GeneratedPart();
+    e.part.no = 7;
+    e.part.text = "set";
+    sess.save(e);
+    sess.clear();
+    assert(sess.get!GeneratedPartTest(1).part.text == "updated");
+    assert(sess.get!GeneratedPartTest(2).part.no == 7);
+
+    // embedded objects without any column to write, one of them null
+    auto o = new GeneratedOnlyTest();
+    o.id = 1;
+    o.name = "new";
+    o.part = new GeneratedOnly();
+    sess.save(o);
+    o.name = "changed";
+    sess.update(o);
+    sess.clear();
+    assert(sess.get!GeneratedOnlyTest(1).name == "changed");
+
+    // a key works when the caller sets its @Generated part, and is refused otherwise
+    auto k = new GeneratedPartKeyTest();
+    k.key = new GeneratedPartKey();
+    k.key.b = 5;
+    k.name = "new";
+    assertThrown!TransientObjectException(sess.save(k));
+    assertThrown!TransientObjectException(sess.persist(k));
+    assertThrown!TransientObjectException(sess.update(k));
+    assertThrown!TransientObjectException(sess.remove(k));
+    k.key.a = 1;
+    sess.save(k);
+    k.name = "changed";
+    sess.update(k);
+    sess.clear();
+    auto loaded = sess.get!GeneratedPartKeyTest(k.key);
+    assert(loaded !is null && loaded.name == "changed");
+    sess.remove(loaded);
+    sess.clear();
+    assert(sess.get!GeneratedPartKeyTest(k.key) is null);
+}
+
 unittest {
     // the generators of float and double properties run for NaN, the default, and for 0 (#170)
     EntityMetaData schema = new SchemaInfoImpl!(GeneratedFloatTest, GeneratedFloatKeyTest);

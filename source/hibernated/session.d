@@ -857,6 +857,7 @@ class SessionImpl : Session {
     /// Persist the given transient instance, first assigning a generated identifier if not assigned; returns generated value
     override Variant save(Object obj) {
         auto info = metaData.findEntityForObject(obj);
+        enforceEmbeddedKeyComplete(info, obj);
         if (!info.isKeySet(obj)) {
             if (info.getKeyProperty().generated && !dialect.supportsGeneratedKeys()) {
                 // the database cannot generate keys: the dialect generates it before the insert
@@ -912,6 +913,7 @@ class SessionImpl : Session {
 	override void persist(Object obj) {
         auto info = metaData.findEntityForObject(obj);
         enforceHelper!TransientObjectException(info.isKeySet(obj), "Cannot persist entity w/o key assigned");
+        enforceEmbeddedKeyComplete(info, obj);
         generateNonKeyValues(obj, info);
 		string query = metaData.generateInsertAllFieldsForEntity(obj, dialect, info);
 		PreparedStatement stmt = prepareStatement(query);
@@ -923,9 +925,23 @@ class SessionImpl : Session {
         saveRelations(info, obj);
     }
 
+    /// Refuses an `@EmbeddedId` with an unset `@Generated` part: the database would choose its value, which isn't
+    /// read back, so the object would no longer match its row (#172).
+    private static void enforceEmbeddedKeyComplete(const EntityInfo info, Object obj) {
+        const key = info.getKeyProperty();
+        if (!key.embedded || !info.isKeySet(obj))
+            return;
+        Object keyObject = key.getObjectFunc(obj);
+        foreach (part; key.referencedEntity)
+            enforceHelper!TransientObjectException(!part.generated || part.isSetFunc(keyObject), "Entity " ~ info.name
+                    ~ ": the part " ~ part.propertyName ~ " of the key " ~ key.propertyName
+                    ~ " is not set; generated values are not supported in an @EmbeddedId");
+    }
+
     override void update(Object obj) {
         auto info = metaData.findEntityForObject(obj);
         enforceHelper!TransientObjectException(info.isKeySet(obj), "Cannot persist entity w/o key assigned");
+        enforceEmbeddedKeyComplete(info, obj);
         string query = metaData.generateUpdateForEntity(obj, dialect, info);
         //trace("Query: " ~ query);
         {
@@ -945,6 +961,7 @@ class SessionImpl : Session {
     // renamed from Session.delete since delete is D keyword
     override void remove(Object obj) {
         auto info = metaData.findEntityForObject(obj);
+        enforceEmbeddedKeyComplete(info, obj);
         deleteRelations(info, obj);
         string query = "DELETE FROM " ~ dialect.quoteIfNeeded(info.tableName) ~ " WHERE ";
         if (info.keyProperty.relation == RelationType.Embedded) {

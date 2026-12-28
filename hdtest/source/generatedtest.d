@@ -51,10 +51,26 @@ class Generated3 {
     string name;
 }
 
+// A generated field in an embedded object (#172)
+@Embeddable
+class Ticket {
+    @Generated
+    int ticketNo;
+    string title;
+}
+
+@Entity
+class Visit {
+    @Id
+    long id;
+    @Embedded
+    Ticket ticket;
+}
+
 class GeneratedTest : HibernateTest {
     override
     EntityMetaData buildSchema() {
-        return new SchemaInfoImpl!(Generated1, Generated2, Generated3);
+        return new SchemaInfoImpl!(Generated1, Generated2, Generated3, Ticket, Visit);
     }
 
     @Test("generated.non-key-generator")
@@ -192,5 +208,28 @@ class GeneratedTest : HibernateTest {
         // The ID should not have changed.
         assert(g2Id == g2.myId);
         assert(g2.counter1 == 11);
+    }
+
+    @Test("generated.in-embedded-object")
+    void generatedInEmbeddedTest() {
+        Session sess = sessionFactory.openSession();
+        scope (exit) sess.close();
+
+        Visit v = new Visit();
+        v.id = 1;
+        v.ticket = new Ticket();
+        v.ticket.title = "unset"; // ticketNo comes from the database
+        sess.save(v);
+        v.ticket.title = "updated";
+        sess.update(v);
+        Visit given = new Visit();
+        given.id = 2;
+        given.ticket = new Ticket();
+        given.ticket.ticketNo = 42;
+        given.ticket.title = "set";
+        sess.save(given);
+        sess.clear();
+        assert(sess.get!Visit(1).ticket.title == "updated");
+        assert(sess.get!Visit(2).ticket.ticketNo == 42);
     }
 }
