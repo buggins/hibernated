@@ -546,7 +546,7 @@ class QueryParser {
 	}
 
 	void parseWhereClause(int start, int end) {
-		enforceHelper!QuerySyntaxException(start < end, "Invalid WHERE clause" ~ errorContext(tokens[start]));
+		enforceHelper!QuerySyntaxException(start < end, "Empty WHERE clause" ~ errorContext(tokens[start - 1]));
 		whereClause = new Token(tokens[start].pos, TokenType.Expression, tokens, start, end);
 		//trace("before convert fields:\n" ~ whereClause.dump(0));
 		convertFields(whereClause.children);
@@ -580,7 +580,7 @@ class QueryParser {
 			if (lastOpen == -1 && firstClose == -1)
 				return;
 			//trace("folding braces " ~ to!string(lastOpen) ~ " .. " ~ to!string(firstClose));
-			enforceHelper!QuerySyntaxException(lastOpen >= 0 && lastOpen < firstClose, "Unpaired braces in WHERE clause" ~ errorContext(tokens[lastOpen]));
+			enforceHelper!QuerySyntaxException(lastOpen >= 0 && lastOpen < firstClose, "Unpaired braces in WHERE clause" ~ errorContext(items[lastOpen >= 0 ? lastOpen : firstClose]));
 			Token folded = new Token(items[lastOpen].pos, TokenType.Braces, items, lastOpen + 1, firstClose);
 			//			size_t oldlen = items.length;
 			//			int removed = firstClose - lastOpen;
@@ -761,11 +761,11 @@ class QueryParser {
         Token[] list;
         for (int i=0; i <= items.length; i++) {
             if (i == items.length || items[i].type == TokenType.Comma) {
-                enforceHelper!QuerySyntaxException(i > start, "Empty item in comma separated list" ~ errorContext(items[i]));
+                enforceHelper!QuerySyntaxException(i > start, "Empty item in comma separated list" ~ errorContext(braces));
                 enforceHelper!QuerySyntaxException(i != items.length - 1, "Empty item in comma separated list" ~ errorContext(items[i]));
                 Token item = new Token(items[start].pos, TokenType.Expression, braces.children, start, i);
                 foldOperators(item.children);
-                enforceHelper!QuerySyntaxException(item.children.length == 1, "Invalid expression in list item" ~ errorContext(items[i]));
+                enforceHelper!QuerySyntaxException(item.children.length == 1, "Invalid expression in list item" ~ errorContext(items[start]));
                 list ~= item.children[0];
                 start = i + 1;
             }
@@ -1018,6 +1018,12 @@ class QueryParser {
     // Converts a token into SQL and appends it to a WHERE section of a query.
 	void addWhereCondition(Token t, int basePrecedency, Dialect dialect, ParsedQuery res) {
 		if (t.type == TokenType.Expression) {
+			// Folding leaves a single expression; anything else isn't one condition. The rest used to be dropped (#181).
+			enforceHelper!QuerySyntaxException(t.children.length > 0, "Empty expression in WHERE condition" ~ errorContext(t));
+			if (t.children.length > 1) {
+				Token rest = t.children[0].isExpression() ? t.children[1] : t.children[0];
+				enforceHelper!QuerySyntaxException(false, "Syntax error in WHERE condition - operator expected or unexpected token" ~ errorContext(rest));
+			}
 			addWhereCondition(t.children[0], basePrecedency, dialect, res);
 		} else if (t.type == TokenType.Field) {
 			string tableName = t.from.sqlAlias;
@@ -1114,6 +1120,9 @@ class QueryParser {
 			}
 			if (needBraces)
 				res.appendSQL(")");
+		} else {
+			// e.g. braces around something that isn't one expression (#181)
+			enforceHelper!QuerySyntaxException(false, "Syntax error in WHERE condition - unexpected token" ~ errorContext(t));
 		}
 	}
 	
@@ -1876,4 +1885,24 @@ unittest {
     //trace(q.sql);
     assert(q.sql == "SELECT _t2.id, _t2.name, _t2.flags, _t2.comment, _t2.customer_fk FROM customers AS _t1 INNER JOIN users AS _t2 ON _t1.id=_t2.customer_fk WHERE _t1.id = 1");
     
+}
+
+unittest {
+	// invalid conditions are refused; what followed the first expression used to be dropped silently (#181)
+	import hibernated.tests;
+	import hibernated.dialects.mysqldialect;
+	import std.string : indexOf;
+	EntityMetaData schema = new SchemaInfoImpl!(User, Customer, AccountType, T1, TypeTest, Address, Role);
+	Dialect dialect = new MySQLDialect();
+	string where(string condition) {
+		string sql = new QueryParser(schema, "FROM User WHERE" ~ condition).makeSQL(dialect).sql;
+		return sql[sql.indexOf("WHERE") .. $];
+	}
+	foreach (bad; ["", " ", " ORDER BY id", " .id = 1", " .id IN (1)", " .id=1 AND id=2", " (.id = 1)", " id=1 name='x'",
+			" id=1 (name='x')", " ()", " (id=1 name='x') AND id=2", " id IN ()", " id IN (1 2)", " id IN (1,)", " id=1)", " (id=1", " )id=1(",
+			" id = (1 2)", " id=1, name='x'"])
+		assertThrown!QuerySyntaxException(where(bad), bad);
+	assert(where(" id=1 AND (name='x' OR name='y')") == "WHERE _t1.id = 1 AND ( _t1.name = 'x' OR _t1.name = 'y')",
+			where(" id=1 AND (name='x' OR name='y')"));
+	assert(where(" ((id)) IN (1, (2), :p)") == "WHERE _t1.id IN ( 1, 2, ?)", where(" ((id)) IN (1, (2), :p)"));
 }
