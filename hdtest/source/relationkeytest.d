@@ -41,6 +41,21 @@ class Visit {
     Holiday holiday;
 }
 
+// @ManyToMany arrays, loaded with their owner (#97); only Shop knows about the opening days
+@Entity
+class Shop {
+    @Id
+    string name;
+    @ManyToMany
+    OpenDay[] days;
+}
+
+@Entity
+class OpenDay {
+    @Id
+    Date day;
+}
+
 class RelationKeyTest : HibernateTest {
     // ' and \ in every position that matters, including a key that ends in a backslash
     enum quoteName = "O'Brien";
@@ -49,7 +64,7 @@ class RelationKeyTest : HibernateTest {
 
     override
     EntityMetaData buildSchema() {
-        return new SchemaInfoImpl!(Label, Holiday, Visit);
+        return new SchemaInfoImpl!(Label, Holiday, Visit, Shop, OpenDay);
     }
 
     private static string[] labelNames(Holiday h) {
@@ -289,5 +304,64 @@ class RelationKeyTest : HibernateTest {
         sess.remove(sess.get!Label(saved.name));
         foreach (d; days)
             sess.remove(sess.get!Holiday(d));
+    }
+
+    @Test("relationkeys.many-to-many-arrays")
+    void manyToManyArraysTest() {
+        Date d1 = Date(2019, 9, 15);
+        Date d2 = Date(1901, 2, 3);
+        {
+            Session sess = sessionFactory.openSession();
+            scope(exit) sess.close();
+            OpenDay[] days;
+            foreach (d; [d1, d2]) {
+                OpenDay o = new OpenDay();
+                o.day = d;
+                sess.save(o);
+                days ~= o;
+            }
+            foreach (i, name; [quoteName, dirName, escapedQuoteName]) {
+                Shop s = new Shop();
+                s.name = name;
+                s.days = days[0 .. i]; // none, one, two
+                sess.save(s);
+            }
+        }
+        {
+            Session sess = sessionFactory.openSession();
+            scope(exit) sess.close();
+            Shop[] shops = sess.createQuery("FROM Shop").list!Shop();
+            assert(shops.length == 3);
+            foreach (s; shops) {
+                Date[] expected = s.name == quoteName ? null : s.name == dirName ? [d1] : [d2, d1];
+                assert(s.days.map!(o => o.day).array.sort.array == expected, s.name ~ ": " ~ to!string(s.days.length));
+            }
+        }
+        {
+            Session sess = sessionFactory.openSession();
+            scope(exit) sess.close();
+            assert(sess.get!Shop(escapedQuoteName).days.length == 2);
+            void execute(string sql) {
+                sess.doWork((Connection conn) {
+                    Statement stmt = conn.createStatement();
+                    scope(exit) stmt.close();
+                    stmt.executeUpdate(sql);
+                });
+            }
+            Shop s = new Shop();
+            s.name = "Abc";
+            sess.save(s);
+            string other = "Abc";
+            version (USE_MYSQL) {
+                if (cast(MySQLDialect) buildDialect() !is null) // not in the "full" configuration
+                    other = "aBC"; // the same key for MySQL
+            }
+            execute("INSERT INTO open_day_shops (shop_fk, open_day_fk) VALUES ('" ~ other ~ "', '2019-09-15')");
+            version (USE_CLICKHOUSE) // has no unique keys: a link may exist twice
+                execute("INSERT INTO open_day_shops (shop_fk, open_day_fk) VALUES ('Abc', '2019-09-15')");
+        }
+        Session sess = sessionFactory.openSession();
+        scope(exit) sess.close();
+        assert(sess.get!Shop("Abc").days.map!(o => o.day).array == [d1]);
     }
 }

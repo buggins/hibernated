@@ -468,6 +468,20 @@ class JoinTableInfo {
         return "SELECT " ~ dialect.quoteIfNeeded(column2) ~ " FROM " ~ dialect.quoteIfNeeded(_tableName) ~ " WHERE " ~ dialect.quoteIfNeeded(_column1) ~ "=?";
     }
 
+    /// Selects the pairs of keys of the linked entities for `thisKeys` keys (at least 1) of this side, the parameters.
+    /// The keys come from the entities' tables: the ones in the join table may be written differently where the
+    /// database ignores case.
+    string getLinksSelectSQL(const Dialect dialect, size_t thisKeys) const {
+        import std.array : join, replicate;
+        assert(thisKeys > 0);
+        string thisKey = "_t1." ~ dialect.quoteIfNeeded(thisEntity.keyProperty.columnName);
+        string otherKey = "_t2." ~ dialect.quoteIfNeeded(otherEntity.keyProperty.columnName);
+        return "SELECT " ~ thisKey ~ ", " ~ otherKey ~ " FROM " ~ dialect.quoteIfNeeded(thisEntity.tableName) ~ " AS _t1"
+            ~ " INNER JOIN " ~ dialect.quoteIfNeeded(_tableName) ~ " AS _t1_t2 ON " ~ thisKey ~ "=_t1_t2." ~ dialect.quoteIfNeeded(_column1)
+            ~ " INNER JOIN " ~ dialect.quoteIfNeeded(otherEntity.tableName) ~ " AS _t2 ON _t1_t2." ~ dialect.quoteIfNeeded(_column2) ~ "=" ~ otherKey
+            ~ " WHERE " ~ thisKey ~ " IN (" ~ replicate(["?"], thisKeys).join(", ") ~ ")";
+    }
+
     /// `INSERT INTO table (column1, column2) VALUES (?, ?), ...` with `rows` rows (at least 1). The parameters are
     /// this side's key and the other side's key, for each row.
     string getInsertSQL(const Dialect dialect, size_t rows) const {
