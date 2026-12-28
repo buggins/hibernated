@@ -1005,6 +1005,39 @@ unittest {
     assert(p !is null && p.r.a == 1 && p.r.b == 3 && p.name == "updated");
 }
 
+version (unittest) {
+    // a key with a column prefix, and a relation that shares one of its columns (#173)
+    @Embeddable
+    static class PrefixKey {
+        long a;
+        long b;
+    }
+
+    @Entity
+    static class PrefixKeyTest {
+        @EmbeddedId @Embedded("k") PrefixKey key;
+        string name;
+        @ManyToOne @JoinColumn("k_a") PrefixKeyTarget target;
+    }
+
+    @Entity
+    static class PrefixKeyTarget {
+        @Id long id;
+    }
+}
+
+unittest {
+    // update, refresh and remove use the column prefix of an @EmbeddedId (#173)
+    EntityMetaData schema = new SchemaInfoImpl!(PrefixKey, PrefixKeyTest, PrefixKeyTarget);
+    auto info = schema.findEntity("PrefixKeyTest");
+    auto e = new PrefixKeyTest();
+    e.key = new PrefixKey();
+    Dialect dialect = new MySQLDialect();
+    assert(schema.generateUpdateForEntity(e, dialect, info) == "UPDATE prefix_key_test SET name=? WHERE k_a=? AND k_b=?");
+    assert(schema.generateFindByPkForEntity(dialect, info)
+            == "SELECT k_a, k_b, name, k_a FROM prefix_key_test WHERE k_a= ? AND k_b= ?");
+}
+
 unittest {
     // which property is the key (#104)
     EntityMetaData schema = new SchemaInfoImpl!(GeneratorTest, GeneratedTokenTest, GeneratedTokenNoIdTest, IdNotFirstTest);

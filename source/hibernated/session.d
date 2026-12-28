@@ -956,7 +956,7 @@ class SessionImpl : Session {
                 } else {
                     query ~= " AND ";
                 }
-                query ~= dialect.quoteIfNeeded(propertyInfo.columnName) ~ "=?";
+                query ~= dialect.quoteIfNeeded(info.getKeyProperty().embeddedColumnName(propertyInfo)) ~ "=?";
             }
         } else {
             query ~= dialect.quoteIfNeeded(info.getKeyProperty().columnName) ~ "=?";
