@@ -68,6 +68,10 @@ A `@OneToMany` or `@ManyToMany` property is an array (`Role[] roles`) or a lazy 
  - A lazy collection is loaded when it's first used, which needs the session to be open. Prefer it where many objects
    are linked, at least on one side of the relation.
 
+In the same way, a `@ManyToOne` or `@OneToOne` property is an object, loaded together with its owner, or lazy
+(`Lazy!Role role`), loaded when it's first used. For a `@OneToOne` that works on both sides, also on the one without
+the join column.
+
 When a query returns an object that the session already knows, it's the same object:
  - Its simple properties stay as they are.
  - Its relations are read again. A `@ManyToOne`, `@OneToOne` or `@ManyToMany` property with a change that isn't saved

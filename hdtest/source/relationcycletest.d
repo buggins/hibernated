@@ -65,13 +65,38 @@ class CabinKey {
     @OneToOne("key") Lazy!Cabin cabin;
 }
 
+// The same with a reference to the same class
+@Entity
+class LazyStep {
+    @Id long id;
+    string name;
+    @OneToOne @JoinColumn("next_fk") LazyStep next;
+    @OneToOne("next") Lazy!LazyStep previous;
+}
+
+// Both sides are lazy
+@Entity
+class Tent {
+    @Id string id;
+    string name;
+    @OneToOne @JoinColumn("pole_fk") Lazy!TentPole pole;
+}
+
+@Entity
+class TentPole {
+    @Id string id;
+    string name;
+    @OneToOne("pole") Lazy!Tent tent;
+}
+
 class RelationCycleTest : HibernateTest {
     override
     EntityMetaData buildSchema() {
-        return new SchemaInfoImpl!(Crew, Sailor, Guard, GuardBadge, Step, Cabin, CabinKey);
+        return new SchemaInfoImpl!(Crew, Sailor, Guard, GuardBadge, Step, Cabin, CabinKey,
+                LazyStep, Tent, TentPole);
     }
 
-    private static T make(T)(long id) {
+    private static T make(T, K)(K id) {
         T res = new T();
         res.id = id;
         res.name = "n";
@@ -215,10 +240,105 @@ class RelationCycleTest : HibernateTest {
         sess.save(cabin);
         sess.clear();
         CabinKey key = sess.get!CabinKey(1L);
-        assert(key.cabin.get().id == 1 && key.cabin.get().key is key);
+        assert(!key.cabin.loaded); // loaded when it's used (#201)
+        assert(sess.createQuery("FROM CabinKey WHERE id=1").uniqueResult!CabinKey() is key && !key.cabin.loaded);
+        assert(key.cabin.get().id == 1 && key.cabin.get().key is key && key.cabin.loaded);
         assert(sess.get!CabinKey(2L).cabin.get() is null);
         sess.clear();
         cabin = sess.get!Cabin(1L);
-        assert(cabin.key.cabin.get() is cabin);
+        assert(cabin.key.cabin.loaded && cabin.key.cabin.get() is cabin);
+        CabinKey[] keys = sess.createQuery("FROM CabinKey ORDER BY id").list!CabinKey();
+        assert(keys.length == 2 && keys[0].cabin.get() is cabin && keys[1].cabin.get() is null);
+
+        // writing a key doesn't load its cabin, and changes nothing there
+        sess.clear();
+        key = sess.get!CabinKey(1L);
+        key.name = "changed";
+        sess.update(key);
+        assert(!key.cabin.loaded);
+        assert(key.cabin.get().id == 1 && key.cabin.get().key.name == "changed");
+
+        // refresh discards what was assigned
+        key.cabin = cast(Cabin) null;
+        sess.refresh(key);
+        assert(key.cabin.get() is sess.get!Cabin(1L));
+
+        // an object of the caller, new to the session or not
+        CabinKey own = new CabinKey();
+        sess.load(own, 1L);
+        assert(own.name == "changed" && own.cabin.get().id == 1);
+        sess.clear();
+        own = new CabinKey();
+        sess.load(own, 1L);
+        assert(own.cabin.get().id == 1 && own.cabin.get().key is own);
+
+        // a loader from before clear
+        sess.clear();
+        key = sess.get!CabinKey(1L);
+        sess.clear();
+        assert(key.cabin.get().id == 1);
+
+        // the cabin gets the other key before the first one is asked for its cabin
+        sess.clear();
+        key = sess.get!CabinKey(1L);
+        CabinKey key2 = sess.get!CabinKey(2L);
+        cabin = make!Cabin(1L);
+        cabin.key = key2;
+        sess.update(cabin);
+        assert(key.cabin.get() is null && key2.cabin.get().id == 1);
+        // read again, although the ids of the two objects differ
+        assert(sess.get!CabinKey(2L) is key2 && !key2.cabin.loaded && key2.cabin.get().id == 1);
+    }
+
+    @Test("relationcycles.lazy-same-class")
+    void lazySameClassTest() {
+        Session sess = sessionFactory.openSession();
+        scope(exit) sess.close();
+        // 1 -> 2 -> 3, and 4 -> 4
+        LazyStep[] steps = [null];
+        foreach (long id; 1 .. 5) {
+            steps ~= make!LazyStep(id);
+            sess.save(steps[$ - 1]);
+        }
+        foreach (pair; [[1, 2], [2, 3], [4, 4]]) {
+            steps[pair[0]].next = steps[pair[1]];
+            sess.update(steps[pair[0]]);
+        }
+        sess.clear();
+        LazyStep s3 = sess.get!LazyStep(3L);
+        assert(!s3.previous.loaded);
+        LazyStep s2 = s3.previous.get();
+        assert(s2.id == 2 && s2.next is s3 && !s2.previous.loaded);
+        LazyStep s1 = s2.previous.get();
+        assert(s1.id == 1 && s1.next is s2 && s1.previous.get() is null);
+        LazyStep s4 = sess.get!LazyStep(4L);
+        assert(s4.next is s4 && s4.previous.get() is s4);
+        sess.clear();
+        assert(s4.previous.get() is s4);
+        s4 = sess.get!LazyStep(4L);
+        sess.clear();
+        assert(s4.previous.get().id == 4);
+    }
+
+    @Test("relationcycles.lazy-both-sides")
+    void lazyBothSidesTest() {
+        Session sess = sessionFactory.openSession();
+        scope(exit) sess.close();
+        foreach (id; ["it's", "p2"])
+            sess.save(make!TentPole(id));
+        Tent tent = make!Tent("t1");
+        tent.pole = sess.get!TentPole("it's");
+        sess.save(tent);
+        sess.clear();
+        TentPole pole = sess.get!TentPole("it's");
+        assert(!pole.tent.loaded);
+        tent = pole.tent.get();
+        assert(tent.id == "t1" && tent.pole.get() is pole);
+        assert(sess.get!TentPole("p2").tent.get() is null);
+        sess.clear();
+        tent = sess.get!Tent("t1");
+        assert(!tent.pole.loaded);
+        pole = tent.pole.get();
+        assert(!pole.tent.loaded && pole.tent.get() is tent);
     }
 }
