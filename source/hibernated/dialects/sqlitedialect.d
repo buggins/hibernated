@@ -170,7 +170,9 @@ class SQLiteDialect : Dialect {
         string unsigned = "";
         if (cast(NumberType)type !is null) {
             len = (cast(NumberType)type).length;
-            unsigned = (cast(NumberType)type).unsigned ? " UNSIGNED" : "";
+            // AUTOINCREMENT is allowed only on a column declared exactly INTEGER (#180)
+            bool autoincKey = !fk && pi.key && pi.generated;
+            unsigned = (cast(NumberType)type).unsigned && !autoincKey ? " UNSIGNED" : "";
         }
         if (cast(StringType)type !is null) {
             len = (cast(StringType)type).length;

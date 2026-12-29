@@ -67,10 +67,26 @@ class Visit {
     Ticket ticket;
 }
 
+// Generated unsigned keys, and a reference to one (#180)
+@Entity
+class Church {
+    size_t id;
+    string name;
+}
+
+@Entity
+class Parish {
+    @Id @Generated
+    uint parishId;
+    string name;
+    @ManyToOne @JoinColumn("church_fk")
+    Church church;
+}
+
 class GeneratedTest : HibernateTest {
     override
     EntityMetaData buildSchema() {
-        return new SchemaInfoImpl!(Generated1, Generated2, Generated3, Ticket, Visit);
+        return new SchemaInfoImpl!(Generated1, Generated2, Generated3, Ticket, Visit, Church, Parish);
     }
 
     @Test("generated.non-key-generator")
@@ -115,6 +131,31 @@ class GeneratedTest : HibernateTest {
         sess.update(g1);
         // The ID should not have changed.
         assert(g1.myId == g1Id);
+    }
+
+    @Test("generated.unsigned-key")
+    void unsignedKeyTest() {
+        Session sess = sessionFactory.openSession();
+        scope (exit) sess.close();
+
+        Church first = new Church();
+        first.name = "first";
+        sess.save(first);
+        Church second = new Church();
+        second.name = "second";
+        sess.save(second);
+        assert(first.id != 0 && second.id != 0 && first.id != second.id);
+
+        Parish parish = new Parish();
+        parish.name = "parish";
+        parish.church = second;
+        sess.save(parish);
+        assert(parish.parishId != 0);
+
+        sess.clear();
+        parish = sess.get!Parish(parish.parishId);
+        assert(parish.name == "parish");
+        assert(parish.church.id == second.id && parish.church.name == "second");
     }
 
     @Test("generated.mannually-set-id-generated")
