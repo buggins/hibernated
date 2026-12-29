@@ -3955,11 +3955,27 @@ class SchemaInfoImpl(T...) : SchemaInfo {
         check(t.column2, t.otherEntity, other.column1, other.thisEntity);
         check(t.column2, t.otherEntity, other.column2, other.otherEntity);
     }
+    /// Checks that no two references of `e` have the same column: INSERT would name it twice, which MySQL refuses,
+    /// while SQLite silently keeps only one value (#216). They may share a column of the `@EmbeddedId`, which only
+    /// the key writes. Names are compared exactly: they are case-sensitive on ClickHouse.
+    private static void checkJoinColumns(const EntityInfo e) {
+        string[string] references; // property names by column
+        foreach (p; e) {
+            if (!(p.manyToOne || p.oneToOne) || p.columnName is null || isEmbeddedKeyColumn(e, p.columnName))
+                continue;
+            if (auto other = p.columnName in references)
+                throw new MappingException(e.name ~ "." ~ *other ~ " and " ~ e.name ~ "." ~ p.propertyName
+                    ~ " have the same column " ~ p.columnName ~ ". Give each a column of its own: @JoinColumn(\"name\"),"
+                    ~ " or @JoinColumn alone for a name made from the property's");
+            references[p.columnName] = p.propertyName;
+        }
+    }
     this() {
         JoinTableInfo[string] joinTables;
         // update entity._metadata reference
         foreach(e; entities) {
             e._metadata = this;
+            checkJoinColumns(e);
             int columnOffset = 0;
             foreach(p; e._properties) {
                 if (p.manyToMany) {

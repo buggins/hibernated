@@ -3756,6 +3756,43 @@ version (unittest) struct WrongNames {
         WrongStadium home;
     }
 
+    // Two references with the same column: by default, by name, and with one of the @EmbeddedId (allowed)
+    @Entity static class WrongTransfer {
+        @Id long id;
+        @ManyToOne WrongStadium from;
+        @ManyToOne WrongStadium to;
+    }
+
+    @Entity static class WrongLoan {
+        @Id long id;
+        @ManyToOne @JoinColumn("place") WrongStadium from;
+        @OneToOne @JoinColumn("place") Lazy!WrongStadium to;
+    }
+
+    // different columns on ClickHouse
+    @Entity static class CasedLoan {
+        @Id long id;
+        @ManyToOne @JoinColumn("place") WrongStadium from;
+        @ManyToOne @JoinColumn("Place") WrongStadium to;
+    }
+
+    @Entity static class NamedTransfer {
+        @Id long id;
+        @ManyToOne WrongStadium from;
+        @ManyToOne @JoinColumn WrongStadium to;
+    }
+
+    @Embeddable static class SeatId {
+        @Column("stadium_no") long stadiumNo;
+        long number;
+    }
+
+    @Entity static class Seat {
+        @EmbeddedId SeatId id;
+        @ManyToOne @JoinColumn("stadium_no") WrongStadium stadium;
+        @ManyToOne @JoinColumn("stadium_no") Lazy!WrongStadium lazyStadium;
+    }
+
     // The lazy reference is a private field behind a property
     @Entity static class PartOwner {
         @Id long id;
@@ -3790,6 +3827,16 @@ unittest {
     assert(e !is null && e.msg.canFind("WrongMatch.home"));
     e = collectException!MappingException(new SchemaInfoImpl!(WrongNames.WrongStadium, WrongNames.WrongLeague, WrongNames.WrongMatch));
     assert(e !is null && e.msg.canFind("WrongMatch.number"));
+
+    // two references with the same column (#216)
+    e = collectException!MappingException(new SchemaInfoImpl!(WrongNames.WrongStadium, WrongNames.WrongTransfer));
+    assert(e !is null && e.msg.canFind("WrongTransfer.from and WrongTransfer.to") && e.msg.canFind("wrong_stadium_fk"));
+    e = collectException!MappingException(new SchemaInfoImpl!(WrongNames.WrongStadium, WrongNames.WrongLoan));
+    assert(e !is null && e.msg.canFind("WrongLoan.from and WrongLoan.to"));
+    EntityMetaData named = new SchemaInfoImpl!(WrongNames.WrongStadium, WrongNames.NamedTransfer);
+    assert(named["NamedTransfer"]["from"].columnName == "wrong_stadium_fk" && named["NamedTransfer"]["to"].columnName == "to_fk");
+    new SchemaInfoImpl!(WrongNames.WrongStadium, WrongNames.SeatId, WrongNames.Seat);
+    new SchemaInfoImpl!(WrongNames.WrongStadium, WrongNames.CasedLoan);
 
     EntityMetaData schema = new SchemaInfoImpl!(WrongNames.PartOwner, WrongNames.HiddenPart);
     assert(schema["PartOwner"]["hidden"].referencedPropertyName == "owner");
