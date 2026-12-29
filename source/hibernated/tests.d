@@ -3796,6 +3796,42 @@ unittest {
 }
 
 version (unittest) {
+    /// Counts the queries of its connections, and can make one of them fail.
+    private class CountingDataSource : DataSource {
+        import ddbc.common : ConnectionCloseHandler, ConnectionWrapper;
+        import ddbc.core : PreparedStatement;
+        DataSource base;
+        int queries;
+        int failAt; // the number of the query that fails, 0 for none
+
+        this(DataSource base) {
+            this.base = base;
+        }
+
+        override Connection getConnection() {
+            return new CountingConnection(this);
+        }
+
+        private static class CloseHandler : ConnectionCloseHandler {
+            override void onConnectionClosed(Connection connection) {
+                connection.close();
+            }
+        }
+
+        private static class CountingConnection : ConnectionWrapper {
+            CountingDataSource counter;
+            this(CountingDataSource counter) {
+                super(new CloseHandler(), counter.base.getConnection());
+                this.counter = counter;
+            }
+            override PreparedStatement prepareStatement(string query) {
+                if (++counter.queries == counter.failAt)
+                    throw new Exception("query " ~ to!string(counter.queries) ~ " fails");
+                return super.prepareStatement(query);
+            }
+        }
+    }
+
     @Entity
     static class SpellOwner {
         @Id string name;
@@ -3813,31 +3849,11 @@ version (unittest) {
 
 unittest {
     // many foreign keys that are spelled differently than the key, or have another type (#199)
-    import ddbc.common : ConnectionCloseHandler, ConnectionWrapper;
-    import ddbc.core : PreparedStatement;
     import std.format : format;
     DataSource ds = getUnitTestDataSource();
     if (ds is null)
         return; // DB tests disabled
-    int queries;
-    class CountingConnection : ConnectionWrapper {
-        this(Connection base) {
-            super(new class ConnectionCloseHandler {
-                override void onConnectionClosed(Connection connection) {
-                    connection.close();
-                }
-            }, base);
-        }
-        override PreparedStatement prepareStatement(string query) {
-            queries++;
-            return super.prepareStatement(query);
-        }
-    }
-    DataSource counting = new class DataSource {
-        override Connection getConnection() {
-            return new CountingConnection(ds.getConnection());
-        }
-    };
+    auto counting = new CountingDataSource(ds);
     SessionFactory factory = new SessionFactoryImpl(new SchemaInfoImpl!(SpellOwner, SpellItem), getUnitTestDialect(), counting);
     scope(exit) factory.close();
     Session sess = factory.openSession();
@@ -3862,14 +3878,14 @@ unittest {
     void check(int owners, int items, int maxQueries, string expected) {
         foreach (hql; ["FROM SpellOwner ORDER BY name", "FROM SpellItem ORDER BY id"]) {
             sess.clear();
-            queries = 0;
+            counting.queries = 0;
             SpellOwner[] all;
             if (hql == "FROM SpellOwner ORDER BY name")
                 all = sess.createQuery(hql).list!SpellOwner();
             else
                 foreach (item; sess.createQuery(hql).list!SpellItem()[0 .. owners])
                     all ~= item.owner;
-            assert(queries <= maxQueries, hql ~ ": " ~ to!string(queries) ~ " queries");
+            assert(counting.queries <= maxQueries, hql ~ ": " ~ to!string(counting.queries) ~ " queries");
             assert(all.length == owners);
             foreach (i, owner; all) {
                 assert(owner !is null && owner.name == format(expected, i + 1), hql ~ " " ~ to!string(i));
@@ -3890,10 +3906,10 @@ unittest {
     // rows that don't exist: one query tells so, however many there are
     execute("DELETE FROM spell_owner WHERE name <> 'Own001''\\'", "DELETE FROM spell_item WHERE id > 150", "UPDATE spell_item SET owner_fk='Own001''\\' WHERE id=1");
     sess.clear();
-    queries = 0;
+    counting.queries = 0;
     foreach (item; sess.createQuery("FROM SpellItem").list!SpellItem())
         assert((item.owner !is null) == (item.id == 1));
-    assert(queries <= 4, to!string(queries));
+    assert(counting.queries <= 4, to!string(counting.queries));
 
     // an integer that refers to a text, and the other way round
     foreach (types; [["TEXT", "INTEGER"], ["INTEGER", "TEXT"]]) {
@@ -3913,4 +3929,264 @@ unittest {
     sess.clear();
     foreach (i, owner; sess.createQuery("FROM SpellOwner ORDER BY name").list!SpellOwner())
         assert(owner.items.length == 1 && owner.items[0].id == i + 1);
+}
+
+version (unittest) {
+    @Entity
+    static class ChainStep {
+        @Id string id;
+        int n;
+        @ManyToOne @JoinColumn("next_fk") ChainStep next;
+    }
+
+    @Entity
+    static class ChainWagon {
+        @Id long id;
+        @OneToOne @JoinColumn("next_fk") ChainWagon next;
+        @OneToOne("next") ChainWagon previous;
+    }
+
+    @Entity
+    static class ChainFolder {
+        @Id long id;
+        @ManyToOne @JoinColumn("parent_fk") ChainFolder parent;
+        @OneToMany("parent") ChainFolder[] children;
+    }
+
+    @Entity
+    static class GraphNode {
+        @Id long id;
+        @ManyToOne @JoinColumn("a_fk") GraphNode a;
+        @ManyToOne @JoinColumn("b_fk") Lazy!GraphNode b;
+        @OneToOne @JoinColumn("c_fk") GraphNode c;
+        @OneToOne("c") GraphNode back;
+        @OneToMany("a") GraphNode[] members;
+        @OneToMany("b") LazyCollection!GraphNode lazyMembers;
+        @ManyToMany("graph_link", "from_fk", "to_fk") GraphNode[] links;
+    }
+}
+
+unittest {
+    // relations that form long chains don't need a deep stack (#200)
+    import core.thread : Thread;
+    import std.algorithm : canFind, map, sort;
+    import std.array : array;
+    import std.exception : assertThrown;
+    import std.format : format;
+    import std.random : Mt19937, uniform;
+    DataSource ds = getUnitTestDataSource();
+    if (ds is null)
+        return; // DB tests disabled
+    auto counting = new CountingDataSource(ds);
+    SessionFactory factory = new SessionFactoryImpl(new SchemaInfoImpl!(ChainStep, ChainWagon, ChainFolder, GraphNode), getUnitTestDialect(), counting);
+    scope(exit) factory.close();
+    Session sess = factory.openSession();
+    scope(exit) sess.close();
+    void execute(string[] sqls...) {
+        sess.doWork((Connection conn) {
+            Statement stmt = conn.createStatement();
+            scope(exit) stmt.close();
+            foreach (sql; sqls)
+                stmt.executeUpdate(sql);
+        });
+    }
+    enum tables = ["chain_step", "chain_wagon", "chain_folder", "graph_link", "graph_node"];
+    void dropTables() {
+        foreach (table; tables)
+            execute("DROP TABLE IF EXISTS " ~ table);
+    }
+    dropTables();
+    scope(exit) dropTables();
+    execute("CREATE TABLE chain_step (id TEXT COLLATE NOCASE PRIMARY KEY, n INTEGER, next_fk TEXT COLLATE NOCASE)",
+        "CREATE TABLE chain_wagon (id INTEGER PRIMARY KEY, next_fk INTEGER)", "CREATE INDEX chain_wagon_next ON chain_wagon (next_fk)",
+        "CREATE TABLE chain_folder (id INTEGER PRIMARY KEY, parent_fk INTEGER)", "CREATE INDEX chain_folder_parent ON chain_folder (parent_fk)",
+        "CREATE TABLE graph_node (id INTEGER PRIMARY KEY, a_fk INTEGER, b_fk INTEGER, c_fk INTEGER)",
+        "CREATE TABLE graph_link (from_fk INTEGER, to_fk INTEGER)");
+    // Runs `test` with a small stack: less than a nested call for each of the objects would need.
+    void run(int maxQueries, void delegate() test) {
+        sess.clear();
+        counting.queries = 0;
+        Throwable error;
+        auto thread = new Thread({
+            try
+                test();
+            catch (Throwable e) // the test fails in this thread, with the same error
+                error = e;
+        }, 512 * 1024);
+        thread.start();
+        thread.join();
+        if (error !is null)
+            throw error;
+        assert(counting.queries <= maxQueries, to!string(counting.queries));
+    }
+
+    enum count = 2000;
+    string[] rows;
+    foreach (i; 1 .. count + 1) {
+        // the chain of steps ends in a cycle: the last one refers to the one 9 before it
+        rows ~= format("INSERT INTO chain_step (id, n, next_fk) VALUES ('Step%d', 0, '%s%d')", i, i % 3 == 0 ? "STEP" : i % 3 == 1 ? "step" : "Step",
+            i == count ? count - 9 : i + 1);
+        rows ~= format("INSERT INTO chain_wagon (id, next_fk) VALUES (%d, %s)", i, i == count ? "NULL" : to!string(i + 1));
+        rows ~= format("INSERT INTO chain_folder (id, parent_fk) VALUES (%d, %s)", i, i == 1 ? "NULL" : to!string(i - 1));
+    }
+    execute(rows);
+    void checkSteps(ChainStep first) {
+        ChainStep[] all = [first];
+        while (all.length < count)
+            all ~= all[$ - 1].next;
+        foreach (i, step; all)
+            assert(step.id == format("Step%d", i + 1));
+        assert(all[$ - 1].next is all[$ - 10]);
+    }
+    // for the spelled keys, one more query for each step
+    run(2 * count + 10, { checkSteps(sess.get!ChainStep("Step1")); });
+    foreach (long start; [1, count / 2, count]) {
+        run(2 * count + 10, {
+            auto wagon = sess.get!ChainWagon(start);
+            foreach_reverse (i; 1 .. start) {
+                assert(wagon.previous.id == i && wagon.previous.next is wagon);
+                wagon = wagon.previous;
+            }
+            assert(wagon.previous is null);
+            foreach (i; 2 .. count + 1) {
+                assert(wagon.next.id == i && wagon.next.previous is wagon);
+                wagon = wagon.next;
+            }
+            assert(wagon.next is null);
+        });
+        run(2 * count + 10, {
+            auto folder = sess.get!ChainFolder(start);
+            foreach_reverse (i; 1 .. start) {
+                assert(folder.parent.id == i && folder.parent.children == [folder]);
+                folder = folder.parent;
+            }
+            assert(folder.parent is null);
+            foreach (i; 2 .. count + 1) {
+                assert(folder.children.length == 1 && folder.children[0].id == i && folder.children[0].parent is folder);
+                folder = folder.children[0];
+            }
+            assert(folder.children.length == 0);
+        });
+    }
+
+    // a query that fails in the middle of a chain leaves nothing half loaded, and known objects as they were
+    execute("UPDATE chain_step SET next_fk=NULL WHERE id='Step1'");
+    run(2 * count + 10, {
+        auto first = sess.get!ChainStep("Step1");
+        assert(first.next is null);
+        execute("UPDATE chain_step SET next_fk='sTEP2' WHERE id='Step1'");
+        foreach (failAt; [2, 3, 1000]) {
+            counting.queries = 0;
+            counting.failAt = failAt;
+            assertThrown!Exception(sess.get!ChainStep("Step1"));
+            counting.failAt = 0;
+            assert(counting.queries == failAt && first.next is null);
+            foreach (i; [2, 3, 400])
+                assert((cast(SessionImpl) sess).peekFromCache("ChainStep", Variant(format("Step%d", i))) is null);
+        }
+        counting.queries = 0;
+        assert(sess.get!ChainStep("Step1") is first);
+        checkSteps(first);
+        // refresh follows the chain, too
+        sess.clear();
+        counting.queries = 0;
+        auto own = new ChainStep();
+        own.id = "Step1";
+        sess.refresh(own);
+        checkSteps(own);
+    });
+
+    // relations of all kinds between random objects, read in different ways and changed by others in between
+    foreach (seed; 0 .. 40) {
+        auto random = Mt19937(seed);
+        enum nodes = 14;
+        long[nodes + 1] a, b, c; // the stored foreign keys, 0 for null
+        long[][nodes + 1] links;
+        void store() {
+            execute("DELETE FROM graph_node", "DELETE FROM graph_link");
+            c[] = 0;
+            foreach (long i; 1 .. nodes + 1) {
+                a[i] = uniform(0, nodes + 1, random);
+                b[i] = uniform(0, nodes + 1, random);
+                const target = uniform(0, nodes + 1, random);
+                if (!c[].canFind(target)) // one-to-one
+                    c[i] = target;
+                links[i] = null;
+                foreach (_; 0 .. uniform(0, 3, random)) {
+                    const link = uniform(1, nodes + 1, random);
+                    if (!links[i].canFind(link))
+                        links[i] ~= link;
+                }
+                string text(long id) { return id == 0 ? "NULL" : to!string(id); }
+                execute(format("INSERT INTO graph_node (id, a_fk, b_fk, c_fk) VALUES (%d, %s, %s, %s)", i, text(a[i]), text(b[i]), text(c[i])));
+                foreach (link; links[i])
+                    execute(format("INSERT INTO graph_link (from_fk, to_fk) VALUES (%d, %d)", i, link));
+            }
+        }
+        long[] ids(GraphNode[] list) {
+            return list.map!(o => o.id).array.sort.array;
+        }
+        long[] referring(long[] foreignKeys, long id) {
+            long[] res;
+            foreach (i, key; foreignKeys)
+                if (i > 0 && key == id)
+                    res ~= i;
+            return res;
+        }
+        // the objects in `open` and all that can be reached from them are as stored, with one object for each row
+        void check(GraphNode[] open) {
+            GraphNode[long] known;
+            foreach (node; open)
+                known[node.id] = node;
+            assert(known.length == open.length);
+            void see(GraphNode node, long id) {
+                assert((node is null ? 0 : node.id) == id, format("seed %d", seed));
+                if (node is null)
+                    return;
+                if (auto other = id in known) {
+                    assert(*other is node);
+                    return;
+                }
+                known[id] = node;
+                open ~= node;
+            }
+            void seeAll(GraphNode[] list, long[] expected) {
+                assert(ids(list) == expected.dup.sort.array, format("seed %d: %s %s", seed, ids(list), expected));
+                foreach (node; list)
+                    see(node, node.id);
+            }
+            while (open.length > 0) {
+                auto node = open[$ - 1];
+                open = open[0 .. $ - 1];
+                const id = node.id;
+                see(node.a, a[id]);
+                see(node.c, c[id]);
+                const back = referring(c[], id);
+                see(node.back, back.length > 0 ? back[0] : 0);
+                seeAll(node.members, referring(a[], id));
+                seeAll(node.links, links[id]);
+                see(node.b.get(), b[id]);
+                seeAll(node.lazyMembers.get(), referring(b[], id));
+            }
+        }
+        store();
+        sess.clear();
+        const long start = uniform(1, nodes + 1, random);
+        check([sess.get!GraphNode(start)]);
+        sess.clear();
+        check(sess.createQuery("FROM GraphNode").list!GraphNode());
+        // changed by others: a query for all objects reads all relations again
+        store();
+        check(sess.createQuery("FROM GraphNode").list!GraphNode());
+        // the same after a query that fails, at any point
+        store();
+        counting.queries = 0;
+        counting.failAt = uniform(1, 6, random);
+        try
+            sess.createQuery("FROM GraphNode").list!GraphNode();
+        catch (Exception e)
+            assert(e.msg.canFind("fails"), e.msg); // it may need fewer queries, too
+        counting.failAt = 0;
+        check(sess.createQuery("FROM GraphNode").list!GraphNode());
+    }
 }
