@@ -143,6 +143,17 @@ string[] PGSQL_RESERVED_WORDS =
      "VIRTUAL",
      "WHEN",
      "WHERE",
+     // reserved by PostgreSQL, checked with pg_get_keywords() (#218)
+     "ANALYSE", "ANY", "ARRAY", "ASYMMETRIC",
+     "AUTHORIZATION", "BINARY", "BOTH", "COLLATION",
+     "CONCURRENTLY", "CURRENT_CATALOG", "CURRENT_ROLE", "CURRENT_SCHEMA",
+     "CURRENT_USER", "DO", "FALSE", "FETCH",
+     "FREEZE", "GRANT", "ILIKE", "LATERAL",
+     "LEADING", "LOCALTIME", "LOCALTIMESTAMP", "ONLY",
+     "OVERLAPS", "PLACING", "RETURNING", "SESSION_USER",
+     "SIMILAR", "SOME", "SYMMETRIC", "SYSTEM_USER",
+     "TABLESAMPLE", "TRAILING", "TRUE", "VARIADIC",
+     "VERBOSE", "WINDOW", "WITH",
      ];
 
 

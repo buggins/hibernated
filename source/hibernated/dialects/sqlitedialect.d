@@ -142,6 +142,8 @@ string[] SQLITE_RESERVED_WORDS =
      "VIRTUAL",
      "WHEN",
      "WHERE",
+     // #218
+     "NOTHING", "RETURNING",
      ];
 
 

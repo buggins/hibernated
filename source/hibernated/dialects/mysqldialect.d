@@ -100,6 +100,24 @@ string[] MYSQL_RESERVED_WORDS =
 	"GET", "IO_AFTER_GTIDS", "IO_BEFORE_GTIDS",
 	"MASTER_BIND", "ONE_SHOT", "PARTITION",
 	"SQL_AFTER_GTIDS", "SQL_BEFORE_GTIDS",
+	// reserved since MySQL 5.7 or 8 (checked on 5.7 and 8.4, #218)
+	"CUBE", "CUME_DIST", "DENSE_RANK",
+	"EMPTY", "EXCEPT", "FIRST_VALUE",
+	"FUNCTION", "GENERATED", "GROUPING",
+	"GROUPS", "INTERSECT", "JSON_TABLE",
+	"LAG", "LAST_VALUE", "LATERAL",
+	"LEAD", "NTH_VALUE", "NTILE",
+	"OF", "OPTIMIZER_COSTS", "OVER",
+	"PERCENT_RANK", "QUALIFY", "RANK",
+	"RECURSIVE", "ROW", "ROWS",
+	"ROW_NUMBER", "STORED", "SYSTEM",
+	"TABLESAMPLE", "VIRTUAL", "WINDOW",
+	// reserved only by MariaDB (checked on 11.4, #218)
+	"CURRENT_ROLE", "DELETE_DOMAIN_ID", "DO_DOMAIN_IDS",
+	"IGNORE_DOMAIN_IDS", "MASTER_DEMOTE_TO_REPLICA", "MASTER_DEMOTE_TO_SLAVE",
+	"OFFSET", "PAGE_CHECKSUM", "PARSE_VCOL_EXPR",
+	"PORTION", "REF_SYSTEM_ID", "RETURNING",
+	"STATS_AUTO_RECALC", "STATS_PERSISTENT", "STATS_SAMPLE_PAGES",
 ];
 
 class MySQLDialect : Dialect {
@@ -287,6 +305,8 @@ unittest {
 	assert(dialect.quoteSqlString("a\\b\0c\"d\te\r\x07") == `'a\\b\0c"d\te\r` ~ "\x07'"); // #113
 	assert(dialect.quoteIfNeeded("blabla") == "blabla");
 	assert(dialect.quoteIfNeeded("true") == "`true`");
+	foreach (word; ["row", "rank", "groups", "Window", "offset"]) // #218
+		assert(dialect.quoteIfNeeded(word) == "`" ~ word ~ "`");
 	// the table name is compared exactly, without LIKE (#134), as hex literals, which every sql_mode and charset
 	// reads the same (#163)
 	assert(dialect.getCheckTableExistsSQL("a_b") == "SELECT TABLE_NAME FROM information_schema.TABLES"
