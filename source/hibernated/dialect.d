@@ -191,7 +191,7 @@ abstract class Dialect {
 	}
 
 	/// Quotes `s` as an SQL string literal. This version writes backslash escapes
-	/// (`quoteSqlStringWithBackslashEscapes`), the form for MySQL and ClickHouse. On any database no value can end
+	/// (`quoteSqlStringWithBackslashEscapes`), the form for ClickHouse. On any database no value can end
 	/// the literal early, but one that doesn't read backslash escapes stores backslashes and control characters as
 	/// escape text (`\\`, `\n`, ...): dialects for such databases must override it, as SQLite and PostgreSQL do
 	/// (#113).
@@ -211,7 +211,7 @@ abstract class Dialect {
 		return "'" ~ s.replace("'", "''") ~ "'";
 	}
 
-	/// `quoteSqlString` for databases whose string literals read backslash escapes (MySQL, ClickHouse): `'`
+	/// `quoteSqlString` for databases whose string literals always read backslash escapes (ClickHouse): `'`
 	/// doubled; a backslash, NUL, backspace, newline, carriage return and tab written as `\\`, `\0`, `\b`, `\n`,
 	/// `\r`, `\t`; every other character as is.
 	protected final string quoteSqlStringWithBackslashEscapes(string s) {

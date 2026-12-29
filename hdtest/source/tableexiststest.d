@@ -127,6 +127,50 @@ class TableExistsTest : HibernateTest {
         }
     }
 
+    /// HQL string literals match the stored text, also with MySQL's `NO_BACKSLASH_ESCAPES` (#217)
+    @Test("literals.special-characters")
+    void literalsTest() {
+        import std.array : replace;
+        import std.conv : to;
+
+        Session sess = sessionFactory.openSession();
+        scope (exit)
+            sess.close();
+        immutable texts = [`C:\temp`, `C:\\temp`, `\`, `ends with \`, `\'`, `it's`, `\n`, "a\nb", "a\tb\r\n", "\b", `\0`, "é\\ü"];
+        foreach (i, text; texts) {
+            auto row = new TableExistsDecoy();
+            row.id = 100 + i;
+            row.name = text;
+            sess.save(row);
+        }
+        // each mode needs query texts of its own: a statement already prepared keeps the mode it was prepared in
+        void check(string condition) {
+            foreach (i, text; texts) {
+                auto found = sess.createQuery("FROM TableExistsDecoy WHERE name='" ~ text.replace("'", "''") ~ "' AND " ~ condition).list!TableExistsDecoy();
+                assert(found.length == 1 && found[0].id == 100 + i, "literal " ~ [text].to!string);
+            }
+        }
+        check("id > 0");
+        version (USE_MYSQL) {
+            if (cast(MySQLDialect) buildDialect() is null)
+                return; // the "full" configuration runs SQLite
+            void execute(string sql) {
+                sess.doWork((Connection conn) {
+                    Statement stmt = conn.createStatement();
+                    scope (exit)
+                        stmt.close();
+                    stmt.executeUpdate(sql);
+                });
+            }
+            // an own connection setting: restored before the connection goes back to the pool
+            execute("SET @old_mode = @@SESSION.sql_mode");
+            execute("SET SESSION sql_mode = CONCAT(@@SESSION.sql_mode, ',NO_BACKSLASH_ESCAPES')");
+            scope (exit)
+                execute("SET SESSION sql_mode = @old_mode");
+            check("id > 1");
+        }
+    }
+
     @Test("drop-tables.circular-references")
     void dropCircularTest() {
         DBInfo db = new DBInfo(buildDialect(), new SchemaInfoImpl!(Ring1, Ring2));
