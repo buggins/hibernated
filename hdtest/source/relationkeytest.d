@@ -473,6 +473,18 @@ class RelationKeyTest : HibernateTest {
             b.holiday = sess.get!Holiday(d1);
             assert(sess.createQuery("FROM Booking").uniqueResult!Booking() is b);
             assert(b.label.name == "Bk1'\\" && b.holiday.get().day == d1);
+            // until refresh discards them (#191)
+            b.note = "changed";
+            sess.refresh(b);
+            assert(b.note != "changed" && b.label.name == "Bk2" && b.holiday.get().day == d2);
+            Label bk1 = sess.get!Label("Bk1'\\");
+            const days = holidayDays(bk1);
+            bk1.holidays = [sess.get!Holiday(d2)];
+            sess.refresh(bk1);
+            assert(holidayDays(bk1) == days);
+            b.note = "new";
+            b.label = bk1;
+            b.holiday = sess.get!Holiday(d1);
             sess.update(b);
             // the collections of the labels and holidays, too
             b.label.holidays = [b.holiday.get()];
@@ -493,6 +505,14 @@ class RelationKeyTest : HibernateTest {
                 execute(s, "UPDATE booking SET second_fk=label_fk WHERE id=1");
                 assert(s.createQuery("FROM Booking").uniqueResult!Booking() is spelled);
                 assert(spelled.second.get().name == "Bk1'\\");
+                // refresh, with the objects loaded and not
+                execute(s, "UPDATE booking SET label_fk='bK2', second_fk='bK2' WHERE id=1");
+                foreach (i; 0 .. 2) {
+                    s.refresh(spelled);
+                    assert(spelled.label.name == "Bk2" && spelled.second.get().name == "Bk2");
+                    s.clear();
+                }
+                execute(s, "UPDATE booking SET label_fk='Bk1''\\\\', second_fk='Bk1''\\\\' WHERE id=1");
             }
         }
         Session sess = sessionFactory.openSession();
@@ -584,6 +604,11 @@ class RelationKeyTest : HibernateTest {
             assert(t.depot.get() is d && v.home is d);
             // loading a reference isn't a change: another query reads it again
             assert(load() is d && d.trucks.length == 3 && d.vans.length == 3);
+            // refreshed objects stay in the arrays (#191)
+            assert(t.depot.get() is d);
+            sess.refresh(t);
+            sess.refresh(v);
+            assert(d.trucks.length == 3 && d.vans.length == 3 && t.depot.get() is d && v.home is d);
             version (USE_CLICKHOUSE) {} else { // updates need settings there
                 void setDepot(string name) {
                     sess.doWork((Connection conn) {
