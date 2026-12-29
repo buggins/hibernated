@@ -3015,6 +3015,22 @@ unittest {
         assert(street.city.get() is aa);
         sess.refresh(street);
         assert(aa.streets == [street]);
+        // reading it first: its city has an array that leads back to it, and the references of the others in the array
+        // stay lazy, without a query for each (#199)
+        execute(sess, "INSERT INTO keep_street (city_name, street_no, n) VALUES ('AA', 2, 1), ('aa', 3, 1)");
+        sess.clear();
+        street = sess.createQuery("FROM KeepStreet WHERE streetId.streetNo=1").uniqueResult!KeepStreet();
+        assert(!street.city.loaded);
+        aa = street.city.get();
+        assert(aa.name == "Aa" && aa.streets.length == 3);
+        foreach (other; aa.streets) {
+            assert(other is street || !other.city.loaded);
+            assert(other.city.get() is aa);
+        }
+        assert(sess.createQuery("FROM KeepStreet").list!KeepStreet().length == 3 && street.city.get() is aa && aa.streets.length == 3);
+        execute(sess, "DELETE FROM keep_street WHERE street_no > 1");
+        sess.clear();
+        aa = sess.get!KeepCity("Aa");
         house = aa.houses[0];
         // another object for a row that the session knows by another spelling: only the stored simple properties
         aa.n = 99;
@@ -3777,4 +3793,124 @@ unittest {
 
     EntityMetaData schema = new SchemaInfoImpl!(WrongNames.PartOwner, WrongNames.HiddenPart);
     assert(schema["PartOwner"]["hidden"].referencedPropertyName == "owner");
+}
+
+version (unittest) {
+    @Entity
+    static class SpellOwner {
+        @Id string name;
+        int n;
+        @OneToMany("owner") SpellItem[] items;
+    }
+
+    @Entity
+    static class SpellItem {
+        @Id long id;
+        int n;
+        @ManyToOne @JoinColumn("owner_fk") SpellOwner owner;
+    }
+}
+
+unittest {
+    // many foreign keys that are spelled differently than the key, or have another type (#199)
+    import ddbc.common : ConnectionCloseHandler, ConnectionWrapper;
+    import ddbc.core : PreparedStatement;
+    import std.format : format;
+    DataSource ds = getUnitTestDataSource();
+    if (ds is null)
+        return; // DB tests disabled
+    int queries;
+    class CountingConnection : ConnectionWrapper {
+        this(Connection base) {
+            super(new class ConnectionCloseHandler {
+                override void onConnectionClosed(Connection connection) {
+                    connection.close();
+                }
+            }, base);
+        }
+        override PreparedStatement prepareStatement(string query) {
+            queries++;
+            return super.prepareStatement(query);
+        }
+    }
+    DataSource counting = new class DataSource {
+        override Connection getConnection() {
+            return new CountingConnection(ds.getConnection());
+        }
+    };
+    SessionFactory factory = new SessionFactoryImpl(new SchemaInfoImpl!(SpellOwner, SpellItem), getUnitTestDialect(), counting);
+    scope(exit) factory.close();
+    Session sess = factory.openSession();
+    scope(exit) sess.close();
+    void execute(string[] sqls...) {
+        sess.doWork((Connection conn) {
+            foreach (sql; sqls) {
+                Statement stmt = conn.createStatement();
+                scope(exit) stmt.close();
+                stmt.executeUpdate(sql);
+            }
+        });
+    }
+    void create(string keyType, string foreignKeyType) {
+        sess.clear();
+        execute("DROP TABLE IF EXISTS spell_item", "DROP TABLE IF EXISTS spell_owner",
+            "CREATE TABLE spell_owner (name " ~ keyType ~ " PRIMARY KEY, n INTEGER)",
+            "CREATE TABLE spell_item (id INTEGER PRIMARY KEY, n INTEGER, owner_fk " ~ foreignKeyType ~ ")");
+    }
+    scope(exit) execute("DROP TABLE spell_item", "DROP TABLE spell_owner");
+    // loads all owners or all items; item i belongs to owner (i - 1) % owners
+    void check(int owners, int items, int maxQueries, string expected) {
+        foreach (hql; ["FROM SpellOwner ORDER BY name", "FROM SpellItem ORDER BY id"]) {
+            sess.clear();
+            queries = 0;
+            SpellOwner[] all;
+            if (hql == "FROM SpellOwner ORDER BY name")
+                all = sess.createQuery(hql).list!SpellOwner();
+            else
+                foreach (item; sess.createQuery(hql).list!SpellItem()[0 .. owners])
+                    all ~= item.owner;
+            assert(queries <= maxQueries, hql ~ ": " ~ to!string(queries) ~ " queries");
+            assert(all.length == owners);
+            foreach (i, owner; all) {
+                assert(owner !is null && owner.name == format(expected, i + 1), hql ~ " " ~ to!string(i));
+                assert(owner.items.length == items / owners, hql ~ " " ~ owner.name ~ " " ~ to!string(owner.items.length));
+                foreach (item; owner.items)
+                    assert(item.owner is owner && (item.id - 1) % owners == i);
+            }
+        }
+    }
+
+    // only the case differs, in two ways for each owner; more keys than one query asks about
+    create("TEXT COLLATE NOCASE", "TEXT COLLATE NOCASE");
+    foreach (i; 1 .. 151)
+        execute(format("INSERT INTO spell_owner (name, n) VALUES ('Own%03d''\\', 0)", i),
+            format("INSERT INTO spell_item (id, n, owner_fk) VALUES (%d, 0, 'OWN%03d''\\'), (%d, 0, 'own%03d''\\')", i, i, i + 150, i));
+    check(150, 300, 12, "Own%03d'\\");
+
+    // rows that don't exist: one query tells so, however many there are
+    execute("DELETE FROM spell_owner WHERE name <> 'Own001''\\'", "DELETE FROM spell_item WHERE id > 150", "UPDATE spell_item SET owner_fk='Own001''\\' WHERE id=1");
+    sess.clear();
+    queries = 0;
+    foreach (item; sess.createQuery("FROM SpellItem").list!SpellItem())
+        assert((item.owner !is null) == (item.id == 1));
+    assert(queries <= 4, to!string(queries));
+
+    // an integer that refers to a text, and the other way round
+    foreach (types; [["TEXT", "INTEGER"], ["INTEGER", "TEXT"]]) {
+        create(types[0], types[1]);
+        foreach (i; 1 .. 4)
+            execute(format("INSERT INTO spell_owner (name, n) VALUES ('%d', 0)", i),
+                format("INSERT INTO spell_item (id, n, owner_fk) VALUES (%d, 0, '%d'), (%d, 0, '%d')", i, i, i + 3, i));
+        check(3, 6, 8, "%d");
+    }
+
+    // The database ignores spaces at the end, but not the case: 'k1' isn't the key 'K1 ' refers to
+    create("TEXT COLLATE RTRIM", "TEXT COLLATE RTRIM");
+    execute("INSERT INTO spell_owner (name, n) VALUES ('K1', 0), ('K2', 0), ('K3', 0)",
+        "INSERT INTO spell_item (id, n, owner_fk) VALUES (1, 0, 'K1 '), (2, 0, 'K2  '), (3, 0, 'K3 '), (4, 0, 'k1'), (5, 0, 'k3 ')");
+    foreach (item; sess.createQuery("FROM SpellItem ORDER BY id").list!SpellItem())
+        assert(item.id < 4 ? item.owner.name == "K" ~ to!string(item.id) : item.owner is null);
+    sess.clear();
+    foreach (i, owner; sess.createQuery("FROM SpellOwner ORDER BY name").list!SpellOwner())
+        assert(owner.items.length == 1 && owner.items[0].id == i + 1);
 }

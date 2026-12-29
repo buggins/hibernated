@@ -669,8 +669,8 @@ class SessionImpl : Session {
         undoOnFailure(p, obj);
         LazyObjectLoader loader = new LazyObjectLoader(accessor, p, id, obj);
         p.setObjectDelegateFunc(obj, &loader.load);
-        if (isTracked(p) || p.columnName is null)
-            addKnownLinks(obj).references[p.propertyName] = Reference(id, referenceKey(id), cast(void*) loader);
+        // also one that isn't tracked: a query that runs while it's being loaded must not replace the loader (#199)
+        addKnownLinks(obj).references[p.propertyName] = Reference(id, referenceKey(id), cast(void*) loader);
     }
 
     /// The lazy reference `p` of `obj` was loaded: its key may be written differently than the foreign key where the
@@ -2217,25 +2217,88 @@ class QueryImpl : Query
         }
     }
 
-    /// Adds to `own` the keys of the `info` entities that the foreign keys `keys` refer to. These are spelled differently
-    /// where the database ignores case or accents: it's asked which ones it takes for the same, as only it knows. Most
-    /// often there are none, as the rows don't exist, and one query tells so.
-    private void findSpellings(const EntityInfo info, Variant[] keys, ref Variant[Variant] own) {
+    /// Adds to `own` the keys of the `info` entities that the foreign keys `keys` refer to, both as their text. These
+    /// are spelled differently where the database ignores case or accents: it's asked which ones it takes for the same,
+    /// as only it knows. Most often there are none, as the rows don't exist, and one query tells so.
+    private void findSpellings(const EntityInfo info, Variant[] keys, ref string[string] own) {
+        import std.algorithm : canFind;
+        import std.range : chunks;
+        import std.uni : toLower;
         if (keys.length == 0)
             return;
-        const name = info.keyProperty.propertyName;
-        QueryImpl q = cast(QueryImpl) sess.createQuery("SELECT a." ~ name ~ " FROM " ~ info.name ~ " AS a WHERE a." ~ name
-                ~ " IN (" ~ createCommaSeparatedKeyList(keys) ~ ")");
-        q.timeout = timeout;
-        Variant[][] rows = q.listRows();
-        if (rows.length == 0)
+        const name = "a." ~ info.keyProperty.propertyName;
+        string[] texts = findKeys(info, name ~ " IN (" ~ createCommaSeparatedKeyList(keys) ~ ")");
+        if (texts.length == 0)
             return;
         if (keys.length == 1) {
-            own[keys[0]] = normalize(rows[0][0]);
+            own[keyText(keys[0])] = texts[0];
             return;
         }
-        findSpellings(info, keys[0 .. $ / 2], own);
-        findSpellings(info, keys[$ / 2 .. $], own);
+        // Most of them differ only in case: the database confirms these many at a time (#199).
+        string[][string] found; // by the text in lower case
+        foreach (text; texts) {
+            const lower = text.toLower;
+            if (!found.get(lower, null).canFind(text)) // ClickHouse may have two rows for a key
+                found[lower] ~= text;
+        }
+        Variant[][string] pairs; // the keys that may be the same as an own one
+        Variant[] others;
+        foreach (key; keys) {
+            auto match = found.get(keyText(key).toLower, null);
+            if (match.length == 1)
+                pairs[match[0]] ~= key;
+            else
+                others ~= key;
+        }
+        enum maxPairs = 100; // in one query: databases limit the depth of a condition
+        bool[string] confirmed;
+        foreach (chunk; pairs.keys.chunks(maxPairs)) {
+            string condition;
+            foreach (text; chunk) {
+                condition ~= condition.length > 0 ? " OR (" : "(";
+                foreach (i, key; [Variant(text)] ~ pairs[text])
+                    condition ~= (i > 0 ? " AND " : "") ~ name ~ "=" ~ createKeySQL(key);
+                condition ~= ")";
+            }
+            foreach (text; findKeys(info, condition))
+                confirmed[text] = true;
+        }
+        foreach (text, same; pairs) {
+            if (text !in confirmed) {
+                others ~= same;
+                continue;
+            }
+            foreach (key; same)
+                own[keyText(key)] = text;
+        }
+        splitSpellings(info, others, own);
+    }
+
+    /// `findSpellings` for keys that differ by more than case: halves the list until the key of a row that is found is
+    /// known.
+    private void splitSpellings(const EntityInfo info, Variant[] keys, ref string[string] own) {
+        if (keys.length == 0)
+            return;
+        string[] texts = findKeys(info, "a." ~ info.keyProperty.propertyName ~ " IN (" ~ createCommaSeparatedKeyList(keys) ~ ")");
+        if (texts.length == 0)
+            return;
+        if (keys.length == 1) {
+            own[keyText(keys[0])] = texts[0];
+            return;
+        }
+        splitSpellings(info, keys[0 .. $ / 2], own);
+        splitSpellings(info, keys[$ / 2 .. $], own);
+    }
+
+    /// The text of the keys of the `info` entities, `a` in the HQL `condition`
+    private string[] findKeys(const EntityInfo info, string condition) {
+        QueryImpl q = cast(QueryImpl) sess.createQuery("SELECT a." ~ info.keyProperty.propertyName ~ " FROM " ~ info.name
+                ~ " AS a WHERE " ~ condition);
+        q.timeout = timeout;
+        string[] res;
+        foreach (row; q.listRows())
+            res ~= keyText(row[0]);
+        return res;
     }
 
     private void delayedLoadRelations(PropertyLoadMap loadMap) {
@@ -2276,15 +2339,17 @@ class QueryImpl : Query
                         trace("all objects found in cache");
                     }
                     trace("delayedLoadRelations: updating");
-                    Object[Variant] found; // by foreign key
+                    // By the text of the foreign key: it may have another type than the key, as an integer that
+                    // refers to a text key on SQLite (#199).
+                    Object[string] found;
                     foreach (rel; list)
-                        found[normalize(pi.referencedEntity.getKey(rel))] = rel;
+                        found[keyText(pi.referencedEntity.getKey(rel))] = rel;
                     if (list.length > 0) {
                         Variant[] missing;
                         foreach (key; keysToLoad)
-                            if (key !in found && key.type == typeid(string))
+                            if (keyText(key) !in found && key.type == typeid(string))
                                 missing ~= key;
-                        Variant[Variant] own;
+                        string[string] own;
                         findSpellings(pi.referencedEntity, missing, own);
                         foreach (key, ownKey; own)
                             if (Object* rel = ownKey in found)
@@ -2292,9 +2357,9 @@ class QueryImpl : Query
                     }
                     foreach (key, ref item; map.map)
                         foreach (obj; item.list)
-                            sess.setReference(pi, obj, found.get(key, null)); // null: the referenced row doesn't exist
+                            sess.setReference(pi, obj, found.get(keyText(key), null)); // null: the referenced row doesn't exist
                     foreach (key; keysToLoad)
-                        sess.finishReference(pi, key, found.get(key, null));
+                        sess.finishReference(pi, key, found.get(keyText(key), null));
                 } else {
                     assert(false, "Delayed loader for non-join column is not yet implemented for OneToOne and ManyToOne");
                 }
@@ -2308,6 +2373,9 @@ class QueryImpl : Query
                 Object[] list = q.listObjects(null, loadMap);
                 trace("delayedLoadRelations oneToMany/manyToMany: objects loaded " ~ to!string(list.length));
                 EntityCollections collections = new EntityCollections();
+                Variant[string] ownKeys; // by their text, as the foreign keys may have another type (#199)
+                foreach (key; map.keys)
+                    ownKeys[keyText(key)] = key;
                 Object[][Variant] others; // by foreign keys that no object in map has as its key
                 // group by referenced PK
                 foreach(rel; list) {
@@ -2327,8 +2395,8 @@ class QueryImpl : Query
                         //Variant k = pi.entity.keyProperty.getFunc(obj);
                         //trace("key=" ~ k.toString);
                         key = normalize(key);
-                        if (key in map.map)
-                            collections[key] ~= rel;
+                        if (Variant* ownKey = keyText(key) in ownKeys)
+                            collections[*ownKey] ~= rel;
                         else if (map.length == 1)
                             collections[map.keys[0]] ~= rel; // the only one that the query asked for
                         else
@@ -2340,10 +2408,12 @@ class QueryImpl : Query
                 foreach (key; others.byKey)
                     if (key.type == typeid(string))
                         spelled ~= key;
-                Variant[Variant] own;
+                string[string] own;
                 findSpellings(pi.entity, spelled, own);
-                foreach (key, ownKey; own)
-                    collections[ownKey] ~= others[key];
+                foreach (key; spelled)
+                    if (string* text = keyText(key) in own)
+                        if (Variant* ownKey = *text in ownKeys)
+                            collections[*ownKey] ~= others[key];
                 // update objects
                 foreach(key; map.keys) {
                     auto objectsToUpdate = map[key].list;
