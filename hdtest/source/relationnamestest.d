@@ -49,10 +49,19 @@ class Goal {
     @ManyToOne @JoinColumn("match_fk") Lazy!Match match;
 }
 
+// Relations of a class to itself (#183): with generated names, and the two directions of one
+@Entity
+class Shop {
+    @Id string name;
+    @ManyToMany LazyCollection!Shop partners;
+    @ManyToMany("shop_supply", "customer_fk", "supplier_fk") Shop[] suppliers;
+    @ManyToMany("shop_supply", "supplier_fk", "customer_fk") LazyCollection!Shop customers;
+}
+
 class RelationNamesTest : HibernateTest {
     override
     EntityMetaData buildSchema() {
-        return new SchemaInfoImpl!(Course, Student, Club, Match, Goal);
+        return new SchemaInfoImpl!(Course, Student, Club, Match, Goal, Shop);
     }
 
     private static long[] ids(T)(T[] list) {
@@ -115,6 +124,54 @@ class RelationNamesTest : HibernateTest {
         assert(ids(c1.students.get()) == [12L] && ids(c1.waiting) == [13L]);
         sess.remove(c1);
         assert(links(sess, enrolled) == "3-11 ", links(sess, enrolled));
+    }
+
+    @Test("relationnames.many-to-many-same-class")
+    void sameClassTest() {
+        Session sess = sessionFactory.openSession();
+        scope(exit) sess.close();
+        const relation = buildSchema()["Shop"]["partners"].joinTable;
+        assert(relation.tableName == "shop_shops" && relation.column1 == "shop_fk" && relation.column2 == "partners_fk");
+
+        static string[] names(Shop[] list) {
+            return list.map!(x => x.name).array.sort.array;
+        }
+        Shop[string] shops;
+        foreach (name; ["a", "b", "c"]) {
+            shops[name] = new Shop();
+            shops[name].name = name;
+            sess.save(shops[name]);
+        }
+        shops["a"].partners = [shops["b"], shops["c"]];
+        shops["b"].partners = [shops["b"]]; // itself
+        shops["a"].suppliers = [shops["c"]];
+        shops["b"].suppliers = [shops["c"], shops["a"]];
+        sess.update(shops["a"]);
+        sess.update(shops["b"]);
+        enum partners = "SELECT shop_fk, partners_fk FROM shop_shops ORDER BY shop_fk, partners_fk";
+        assert(links(sess, partners) == "a-b a-c b-b ", links(sess, partners));
+
+        sess.clear();
+        Shop a = sess.get!Shop("a");
+        Shop b = sess.get!Shop("b");
+        Shop c = sess.get!Shop("c");
+        assert(names(a.partners.get()) == ["b", "c"] && b.partners.get() == [b] && c.partners.length == 0);
+        assert(a.suppliers == [c] && names(b.suppliers) == ["a", "c"] && c.suppliers.length == 0);
+        assert(a.customers.get() == [b] && names(c.customers.get()) == ["a", "b"]);
+
+        auto found = sess.createQuery("SELECT s FROM Shop AS s JOIN s.partners AS p WHERE p.name=:Name").setParameter("Name", "c").list!Shop();
+        assert(found == [a]);
+
+        // written from the other side
+        c.customers = [a];
+        sess.update(c);
+        a.partners = [b];
+        sess.update(a);
+        sess.clear();
+        assert(names(sess.get!Shop("b").suppliers) == ["a"] && names(sess.get!Shop("a").suppliers) == ["c"]);
+        assert(links(sess, partners) == "a-b b-b ", links(sess, partners));
+        sess.remove(sess.get!Shop("a"));
+        assert(links(sess, partners) == "b-b ", links(sess, partners));
     }
 
     @Test("relationnames.one-to-many")
