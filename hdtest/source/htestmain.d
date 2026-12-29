@@ -15,6 +15,7 @@ import embeddedtest : EmbeddedTest;
 import embeddedidtest : EmbeddedIdTest;
 import transactiontest : TransactionTest;
 import generatedtest : GeneratedTest;
+import relationnamestest : RelationNamesTest;
 import temporaltest : TemporalTest;
 import relationkeytest : RelationKeyTest;
 import relationcycletest : RelationCycleTest;
@@ -70,6 +71,11 @@ int main(string[] args) {
   GeneratedTest test4 = new GeneratedTest();
   test4.setConnectionParams(par);
   runTests(test4);
+
+  // Relations with names in the annotations (#194, #195), and entities without columns to update (#182)
+  RelationNamesTest test11 = new RelationNamesTest();
+  test11.setConnectionParams(par);
+  runTests(test11);
 
   // Dates outside 1970 to 2106 (ClickHouse's DateTime range) and TimeOfDay values
   TemporalTest test6 = new TemporalTest();

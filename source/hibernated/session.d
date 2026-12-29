@@ -1426,7 +1426,7 @@ class SessionImpl : Session {
         enforceEmbeddedKeyComplete(info, obj);
         string query = metaData.generateUpdateForEntity(obj, dialect, info);
         //trace("Query: " ~ query);
-        {
+        if (query.length > 0) { // else the entity has only a key and collections
             PreparedStatement stmt = prepareStatement(query);
             scope(exit) closeStatement(stmt);
             int columnCount = metaData.writeAllColumns(obj, stmt, 1, true);

@@ -115,6 +115,9 @@ abstract class EntityMetaData {
     /// Returns an SQL query to insert all columns aside from the key, as is the case when
     /// calling `Session.save(Object)` and the key, the `@Id` column, is not set.
     public string generateInsertNoKeyForEntity(Object obj, Dialect dialect, const EntityInfo ei) const;
+
+    /// Returns an SQL query to update all columns aside from the key, or `null` if there are none, as for an entity with
+    /// only a key and collections.
     public string generateUpdateForEntity(Object obj, Dialect dialect, const EntityInfo ei) const;
 
     public Variant getPropertyValue(Object obj, string propertyName) const;
@@ -866,52 +869,40 @@ string getUniqueIndexName(T, string m)() {
     return name;
 }
 
-string getJoinTableName(T, string m)() {
-    string name = null;
+/// The names in `@ManyToMany(joinTableName, joinColumn1, joinColumn2)`, `null` where none is given.
+private string[3] getJoinTableNames(T, string m)() {
+    string[3] names;
     static if (is(typeof(__traits(getMember, T, m)) == function)) {
         // function: check overloads
-    Louter:
         foreach(overload; MemberFunctionsTuple!(T, m)) {
             static if (isGetterFunction!(overload, m)) {
                 foreach(a; __traits(getAttributes, overload)) {
-                    static if (is(typeof(a) == JoinTable)) {
-                        name = emptyStringToNull(a.joinTableName);
-                        break Louter;
-                    }
+                    static if (is(typeof(a) == ManyToMany))
+                        names = [a.joinTableName, a.joinColumn1, a.joinColumn2];
                 }
             }
         }
     } else {
         foreach(a; __traits(getAttributes, __traits(getMember,T,m))) {
-            static if (is(typeof(a) == JoinTable)) {
-                name = emptyStringToNull(a.joinTableName);
-                break;
-            }
+            static if (is(typeof(a) == ManyToMany))
+                names = [a.joinTableName, a.joinColumn1, a.joinColumn2];
         }
     }
-    return name;
+    foreach (ref name; names)
+        name = emptyStringToNull(name);
+    return names;
+}
+
+string getJoinTableName(T, string m)() {
+    return getJoinTableNames!(T, m)()[0];
 }
 
 string getJoinTableColumn1(T, string m)() {
-    string column = null;
-    foreach (a; __traits(getAttributes, __traits(getMember,T,m))) {
-        static if (is(typeof(a) == JoinTable)) {
-            column = emptyStringToNull(a.joinColumn1);
-            break;
-        }
-    }
-    return column;
+    return getJoinTableNames!(T, m)()[1];
 }
 
 string getJoinTableColumn2(T, string m)() {
-    string column = null;
-    foreach (a; __traits(getAttributes, __traits(getMember,T,m))) {
-        static if (is(typeof(a) == JoinTable)) {
-            column = emptyStringToNull(a.joinColumn2);
-            break;
-        }
-    }
-    return column;
+    return getJoinTableNames!(T, m)()[2];
 }
 
 string emptyStringToNull(string s) {
@@ -939,45 +930,65 @@ m is member of T eg T.m; m is a collection/array. The ElementType of the collect
 Try to figure out the field name in the type of m which is of type T.
 When m has a attribute of OneToMany with a name, the atribute.name is used.
 */
+/// The name in `@OneToMany(name)`, `null` if none is given.
+private string getOneToManyAnnotationName(T, string m)() {
+    string name = null;
+    foreach (a; __traits(getAttributes, __traits(getMember, T, m))) {
+        static if (is(typeof(a) == OneToMany))
+            name = emptyStringToNull(a.name);
+    }
+    return name;
+}
+
 string getOneToManyReferencedPropertyName(T, string m)() {
-    // first check there is a attribute @OneToMany with a non null name, if so use it!
-    foreach( a; __traits( getAttributes, __traits( getMember, T, m ) ) ) {
-        static if( is( typeof(a) == OneToMany ) && a.name != null && a.name.length != 0 ) {
-            return a.name;
-        }
-    }
-    // No attrib or no name, try to deduce the field name from the type of T's field m
-    alias memberFieldType = typeof(__traits(getMember, T, m));
-    static if( is( memberFieldType == LazyCollection!TAL, TAL ))
-    {
-        alias refererType = TAL;
-    }
-    else
-    {
-        import std.range : ElementType;
-        alias refererType = ElementType!memberFieldType;
-    }
-    // test T has single occurance in refererType
-    static if (__VERSION__ < 2074) {
-        import std.traits : FieldTypeTuple, Filter; // Filter used to be in std.traits
+    enum string annotationName = getOneToManyAnnotationName!(T, m)();
+    static if (annotationName.length > 0) {
+        return annotationName;
     } else {
-        import std.traits : FieldTypeTuple;
-        import std.meta : Filter;
-    }
-    alias refererFields = FieldTypeTuple!refererType;
-    enum bool isSameType(U) = is( T == U ) || is ( Lazy!T == U );
-    alias refererFieldsofTypeT = Filter!( isSameType, refererFields );
-    // assert there is exactly one field with type T in refererFields
-    // when there is more than one use explicit attributes for each field eg: OneToMany( "field name first referer" ).. OneToMany( "field name second referer" )..
-    static assert( refererFieldsofTypeT.length == 1, "auto deduction of OneToMany referencedPropertyName for " ~ T.stringof ~ "." ~ m ~ " failed: ElementType of " ~ refererType.stringof ~ "[] has " ~ refererFieldsofTypeT.length.stringof ~ " of fields " ~ T.stringof ~ ". (Use explicit OneToMany( fieldname in " ~ refererType.stringof ~ " ) annotations for multiple referers.)" );
-    string res = null;
-    foreach( mf; __traits( allMembers, refererType ) ) {
-        static if( is( typeof(__traits(getMember, refererType, mf)) == T ) ) {
-            res = mf;
-            break;
+        // No name, try to deduce the field name from the type of T's field m
+        alias memberFieldType = typeof(__traits(getMember, T, m));
+        static if( is( memberFieldType == LazyCollection!TAL, TAL ))
+        {
+            alias refererType = TAL;
         }
+        else
+        {
+            import std.range : ElementType;
+            alias refererType = ElementType!memberFieldType;
+        }
+        // test T has single occurance in refererType
+        static if (__VERSION__ < 2074) {
+            import std.traits : FieldTypeTuple, Filter; // Filter used to be in std.traits
+        } else {
+            import std.traits : FieldTypeTuple;
+            import std.meta : Filter;
+        }
+        alias refererFields = FieldTypeTuple!refererType;
+        enum bool isSameType(U) = is( T == U ) || is ( Lazy!T == U );
+        alias refererFieldsofTypeT = Filter!( isSameType, refererFields );
+        // assert there is exactly one field with type T in refererFields
+        // when there is more than one use explicit attributes for each field eg: OneToMany( "field name first referer" ).. OneToMany( "field name second referer" )..
+        static assert( refererFieldsofTypeT.length == 1, "auto deduction of OneToMany referencedPropertyName for " ~ T.stringof ~ "." ~ m ~ " failed: ElementType of " ~ refererType.stringof ~ "[] has " ~ refererFieldsofTypeT.length.stringof ~ " of fields " ~ T.stringof ~ ". (Use explicit OneToMany( fieldname in " ~ refererType.stringof ~ " ) annotations for multiple referers.)" );
+        string res = null;
+        foreach( mf; __traits( allMembers, refererType ) ) {
+            static if( is( typeof(__traits(getMember, refererType, mf)) == T ) ) {
+                res = mf;
+                break;
+            }
+        }
+        if (res is null) {
+            foreach( mf; __traits( allMembers, refererType ) ) {
+                static if( is( typeof(__traits(getMember, refererType, mf)) == Lazy!T ) ) {
+                    // not the private field behind a property
+                    static if( isMainMemberForProperty!(refererType, mf) ) {
+                        res = mf;
+                        break;
+                    }
+                }
+            }
+        }
+        return res;
     }
-    return res;
 }
 
 /// Returns the field length of a column, e.g. SQL `code VARCHAR(3)` could be represented in D as
@@ -3834,9 +3845,10 @@ abstract class SchemaInfo : EntityMetaData {
 
     /// Generates an update query for a dialect-specific PreparedStatement.
     override public string generateUpdateForEntity(Object obj, Dialect dialect, const EntityInfo ei) const {
-        string query = dialect.getUpdatePrefix(dialect.quoteIfNeeded(ei.tableName))
-                ~ getAllFieldListForUpdate(obj, dialect, ei, true)
-                ~ " WHERE ";
+        const string columns = getAllFieldListForUpdate(obj, dialect, ei, true);
+        if (columns.length == 0)
+            return null;
+        string query = dialect.getUpdatePrefix(dialect.quoteIfNeeded(ei.tableName)) ~ columns ~ " WHERE ";
         if (ei.getKeyProperty().relation == RelationType.Embedded) {
             auto embeddedEntityInfo = ei.getKeyProperty().referencedEntity;
             bool isFirst = true;
@@ -3911,7 +3923,22 @@ class SchemaInfoImpl(T...) : SchemaInfo {
         enforceHelper!MappingException((obj.classinfo in classMap) !is null, "Cannot find entity by class " ~ obj.classinfo.toString());
         return classMap[obj.classinfo];
     }
+    /// Checks that a column which both sides of a `@ManyToMany` name refers to the same table for both.
+    private static void checkJoinTable(const PropertyInfo p, const JoinTableInfo other) {
+        const t = p.joinTable;
+        void check(string column, const EntityInfo entity, string otherColumn, const EntityInfo otherEntity) {
+            enforceHelper!MappingException(column != otherColumn || entity.tableName == otherEntity.tableName,
+                "@ManyToMany " ~ p.entity.name ~ "." ~ p.propertyName ~ ": column " ~ column ~ " of table " ~ t.tableName
+                ~ " refers to " ~ entity.name ~ " here, but to " ~ otherEntity.name
+                ~ " on the other side. The first column refers to the class with the property: swap the columns on one side.");
+        }
+        check(t.column1, t.thisEntity, other.column1, other.thisEntity);
+        check(t.column1, t.thisEntity, other.column2, other.otherEntity);
+        check(t.column2, t.otherEntity, other.column1, other.thisEntity);
+        check(t.column2, t.otherEntity, other.column2, other.otherEntity);
+    }
     this() {
+        JoinTableInfo[string] joinTables;
         // update entity._metadata reference
         foreach(e; entities) {
             e._metadata = this;
@@ -3919,6 +3946,14 @@ class SchemaInfoImpl(T...) : SchemaInfo {
             foreach(p; e._properties) {
                 if (p.manyToMany) {
                     p.updateJoinTable();
+                    if (auto other = p.joinTable.tableName in joinTables)
+                        checkJoinTable(p, *other);
+                    else
+                        joinTables[p.joinTable.tableName] = p._joinTable;
+                } else if (p.oneToMany) {
+                    enforceHelper!MappingException(p.referencedProperty.manyToOne && p.referencedProperty.referencedEntity is e,
+                        "@OneToMany " ~ e.name ~ "." ~ p.propertyName ~ ": " ~ p.referencedEntityName ~ "."
+                        ~ p.referencedPropertyName ~ " isn't a @ManyToOne reference to " ~ e.name);
                 }
                 p._columnOffset = columnOffset;
                 if (p.embedded) {

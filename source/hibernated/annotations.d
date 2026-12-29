@@ -272,6 +272,7 @@ struct OneToMany {
 /**
  * @ManyToMany(joinTableName, joinColumn1, joinColumn2) - referenced objects use many-to-many relation via additional join table, requires additional parameters to specify join table to implement relation, and fk columns to referene this and related entities.
  * @ManyToMany or @ManyToMany() - referenced objects use many-to-many relation via additional join table, will autogenerate join table name to implement relation, and fk column names to referene this and related entities.
+ * joinColumn1 refers to the class with the property, joinColumn2 to the related class. If both classes have the property, give the same names on both sides, with the two columns swapped.
  */
 struct ManyToMany {
     immutable string joinTableName;

@@ -3276,3 +3276,67 @@ unittest {
         sess.remove(a);
     });
 }
+
+// In a struct, as another test makes a schema of all entities in this module.
+version (unittest) struct WrongNames {
+    // Both sides name the same columns in the same order
+    @Entity static class WrongCourse {
+        @Id long id;
+        @ManyToMany("wrong_enrolment", "course_id", "student_id") WrongStudent[] students;
+    }
+
+    @Entity static class WrongStudent {
+        @Id long id;
+        @ManyToMany("wrong_enrolment", "course_id", "student_id") WrongCourse[] courses;
+    }
+
+    // @OneToMany names a reference to another class, or a property that is no reference
+    @Entity static class WrongStadium {
+        @Id long id;
+    }
+
+    @Entity static class WrongClub {
+        @Id long id;
+        @OneToMany("home") WrongMatch[] matches;
+    }
+
+    @Entity static class WrongLeague {
+        @Id long id;
+        @OneToMany("number") WrongMatch[] matches;
+    }
+
+    @Entity static class WrongMatch {
+        @Id long id;
+        int number;
+        WrongStadium home;
+    }
+
+    // The lazy reference is a private field behind a property
+    @Entity static class PartOwner {
+        @Id long id;
+        HiddenPart[] hidden;
+    }
+
+    @Entity static class HiddenPart {
+        @Id long id;
+        private Lazy!PartOwner _owner;
+        @ManyToOne @JoinColumn("owner_fk") @property PartOwner owner() { return _owner; }
+        @property void owner(PartOwner value) { _owner = value; }
+    }
+
+}
+
+unittest {
+    // relations whose names don't fit are refused (#194, #195)
+    import std.algorithm : canFind;
+    import std.exception : collectException;
+    auto e = collectException!MappingException(new SchemaInfoImpl!(WrongNames.WrongCourse, WrongNames.WrongStudent));
+    assert(e !is null && e.msg.canFind("wrong_enrolment"));
+    e = collectException!MappingException(new SchemaInfoImpl!(WrongNames.WrongStadium, WrongNames.WrongClub, WrongNames.WrongMatch));
+    assert(e !is null && e.msg.canFind("WrongMatch.home"));
+    e = collectException!MappingException(new SchemaInfoImpl!(WrongNames.WrongStadium, WrongNames.WrongLeague, WrongNames.WrongMatch));
+    assert(e !is null && e.msg.canFind("WrongMatch.number"));
+
+    EntityMetaData schema = new SchemaInfoImpl!(WrongNames.PartOwner, WrongNames.HiddenPart);
+    assert(schema["PartOwner"]["hidden"].referencedPropertyName == "owner");
+}
