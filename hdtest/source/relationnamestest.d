@@ -58,10 +58,25 @@ class Shop {
     @ManyToMany("shop_supply", "supplier_fk", "customer_fk") LazyCollection!Shop customers;
 }
 
+// Names that some database reserves (#218), also those of the tables groups and empty
+@Entity
+class Groups {
+    @Id long id;
+    int row;
+    int rank;
+    int window;
+    int array;
+    int nothing;
+    int returning;
+    @UniqueKey int system;
+    @ManyToOne @JoinColumn("lead") Groups over;
+    @ManyToMany("empty", "of", "rows") Groups[] except;
+}
+
 class RelationNamesTest : HibernateTest {
     override
     EntityMetaData buildSchema() {
-        return new SchemaInfoImpl!(Course, Student, Club, Match, Goal, Shop);
+        return new SchemaInfoImpl!(Course, Student, Club, Match, Goal, Shop, Groups);
     }
 
     private static long[] ids(T)(T[] list) {
@@ -124,6 +139,39 @@ class RelationNamesTest : HibernateTest {
         assert(ids(c1.students.get()) == [12L] && ids(c1.waiting) == [13L]);
         sess.remove(c1);
         assert(links(sess, enrolled) == "3-11 ", links(sess, enrolled));
+    }
+
+    @Test("relationnames.reserved-words")
+    void reservedWordsTest() {
+        Session sess = sessionFactory.openSession();
+        scope(exit) sess.close();
+        Groups[] groups;
+        foreach (int id; 1 .. 4) {
+            groups ~= new Groups();
+            groups[$ - 1].id = id;
+            groups[$ - 1].row = 10 - id;
+            groups[$ - 1].rank = id * 2;
+            groups[$ - 1].system = id;
+            groups[$ - 1].window = groups[$ - 1].array = groups[$ - 1].nothing = groups[$ - 1].returning = id * 3;
+            if (id > 1) {
+                groups[$ - 1].over = groups[0];
+                groups[$ - 1].except = groups[0 .. id - 1].dup;
+            }
+            sess.save(groups[$ - 1]);
+        }
+        groups[2].rank = 1;
+        sess.update(groups[2]);
+        sess.clear();
+
+        auto found = sess.createQuery("FROM Groups WHERE rank<5 AND over.row=9 AND window=array AND nothing=returning ORDER BY row").list!Groups();
+        assert(found.length == 2 && found[0].id == 3 && found[0].rank == 1 && found[0].window == 9 && found[1].id == 2);
+        assert(found[0].over is found[1].over && ids(found[0].except) == [1L, 2L]);
+        found = sess.createQuery("SELECT g FROM Groups AS g JOIN g.except AS e WHERE e.system=2").list!Groups();
+        assert(ids(found) == [3L]);
+        sess.remove(found[0]);
+        sess.clear();
+        assert(sess.createQuery("SELECT g FROM Groups AS g JOIN g.except AS e WHERE e.system=2").list!Groups().length == 0);
+        assert(ids(sess.get!Groups(2L).except) == [1L]);
     }
 
     @Test("relationnames.many-to-many-same-class")
