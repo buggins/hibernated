@@ -257,7 +257,8 @@ class QueryParser {
         return res;
     }
 
-    private bool isBackReferenceProperty(FromClauseItem a, const PropertyInfo p) {
+    /// Whether `p`, a property of `a`, refers back to the object that `a` was joined from.
+    package static bool isBackReferenceProperty(FromClauseItem a, const PropertyInfo p) {
         if (a.base is null)
             return false;
         auto baseEntity = a.base.entity;
@@ -272,11 +273,18 @@ class QueryParser {
         return false;
     }
 
+    private static bool isOnPath(FromClauseItem a, const EntityInfo entity) {
+        for (FromClauseItem item = a; item !is null; item = item.base)
+            if (item.entity == entity)
+                return true;
+        return false;
+    }
     private void processAutoFetchReferences(FromClauseItem a) {
         foreach (p; a.entity.properties) {
             if (p.lazyLoad)
                 continue;
-            if (p.oneToOne && !isBackReferenceProperty(a, p)) {
+            // A class that is on the path already would be joined again and again: such a reference is loaded separately.
+            if (p.oneToOne && !isBackReferenceProperty(a, p) && !isOnPath(a, p.referencedEntity)) {
                 FromClauseItem res = ensureItemFetched(a, p);
                 processAutoFetchReferences(res);
             }
