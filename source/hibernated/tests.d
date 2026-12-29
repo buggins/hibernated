@@ -2312,6 +2312,22 @@ version (unittest) {
         @OneToOne("badge") KeepOwner owner;
     }
 
+    // the side without the column is lazy (#201)
+    @Entity
+    static class KeepSeat {
+        @Id long id;
+        int n;
+        @ManyToOne @JoinColumn("role_fk") KeepRole role;
+        @OneToOne("seat") Lazy!KeepChair chair;
+    }
+
+    @Entity
+    static class KeepChair {
+        @Id long id;
+        int n;
+        @OneToOne @JoinColumn("seat_fk") KeepSeat seat;
+    }
+
     // for refresh (#191)
     @Entity
     static class KeepBox {
@@ -2418,7 +2434,8 @@ unittest {
     import std.array : array, join;
     import std.exception : assertThrown;
     EntityMetaData schema = new SchemaInfoImpl!(KeepUser, KeepRole, KeepTag, KeepTeam, KeepOwner, KeepBadge, KeepPageId, KeepPage, KeepBook,
-            StaleTeam, StaleRole, StaleUser, KeepBox, KeepItem, KeepNamed, KeepCity, KeepHouse, KeepLineId, KeepLine, KeepBill, KeepStreetId, KeepStreet);
+            StaleTeam, StaleRole, StaleUser, KeepBox, KeepItem, KeepNamed, KeepCity, KeepHouse, KeepLineId, KeepLine, KeepBill, KeepStreetId, KeepStreet,
+            KeepSeat, KeepChair);
     DataSource ds = getUnitTestDataSource();
     if (ds is null)
         return; // DB tests disabled
@@ -2934,6 +2951,22 @@ unittest {
         assert(box.items.loaded && box.items.length == 2 && box.role.id == 1);
         sess.refresh(box);
         assert(box.items.length == 1 && box.role.id == 3);
+    });
+    run((sess, u) {
+        // the lazy side of a @OneToOne without the column stays as it was when refresh fails, too
+        execute(sess, "DELETE FROM keep_chair", "DELETE FROM keep_seat", "INSERT INTO keep_seat (id, n, role_fk) VALUES (1, 1, 1)",
+            "INSERT INTO keep_chair (id, n, seat_fk) VALUES (1, 1, 1)");
+        auto seat = sess.get!KeepSeat(1L);
+        assert(!seat.chair.loaded);
+        execute(sess, "UPDATE keep_seat SET role_fk=3");
+        failingRefresh(sess, seat, "keep_role");
+        assert(!seat.chair.loaded);
+        auto chair = new KeepChair();
+        seat.chair = chair;
+        failingRefresh(sess, seat, "keep_role");
+        assert(seat.chair.loaded && seat.chair.get() is chair && seat.role.id == 1);
+        sess.refresh(seat);
+        assert(!seat.chair.loaded && seat.chair.get().id == 1 && seat.chair.get().seat is seat && seat.role.id == 3);
     });
     run((sess, u) {
         // a class without a default constructor

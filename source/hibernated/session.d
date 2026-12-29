@@ -615,6 +615,8 @@ class SessionImpl : Session {
 
     /// Whether the reference `p` of `obj` has a change that `update` is to save.
     package bool isChanged(const PropertyInfo p, Object obj) {
+        if (!isTracked(p))
+            return false;
         Reference* known = getKnownReference(p, obj);
         if (known is null)
             return false;
@@ -657,7 +659,8 @@ class SessionImpl : Session {
         setKnownReference(p, obj, value);
     }
 
-    /// A query sets the lazy reference `p` of `obj` to the object with the key `id`, loaded when it's used.
+    /// A query sets the lazy reference `p` of `obj` to the object with the key `id`, loaded when it's used. Without a
+    /// column of its own, `id` is the key of `obj`, and the object is the one that refers to it (#201).
     package void setLazyReference(const PropertyInfo p, Object obj, Variant id) {
         if (Reference* known = getKnownReference(p, obj)) {
             if (known.loader !is null && p.loaderContextFunc(obj) is known.loader && keyText(known.id) == keyText(id))
@@ -666,7 +669,7 @@ class SessionImpl : Session {
         undoOnFailure(p, obj);
         LazyObjectLoader loader = new LazyObjectLoader(accessor, p, id, obj);
         p.setObjectDelegateFunc(obj, &loader.load);
-        if (isTracked(p))
+        if (isTracked(p) || p.columnName is null)
             addKnownLinks(obj).references[p.propertyName] = Reference(id, referenceKey(id), cast(void*) loader);
     }
 
@@ -1175,6 +1178,14 @@ class SessionImpl : Session {
         Query q = createQuery(hql).setParameter("Fk", fk);
         Object[] res = q.listObjects();
         return res;
+    }
+
+    /// The object that refers to the one with the key `id` by the other side of the `@OneToOne` property `p`, which has
+    /// no column; `null` if there is none
+    package Object loadReferringObject(const PropertyInfo p, Variant id) {
+        Object[] res = createQuery("FROM " ~ p.referencedEntity.name ~ " WHERE " ~ p.referencedPropertyName ~ "."
+                ~ p.entity.keyProperty.propertyName ~ "=:Id").setParameter("Id", id).listObjects();
+        return res.length > 0 ? res[0] : null;
     }
 
     /// Re-read the state of the given instance from the underlying database, with its relations (#191).
@@ -2090,8 +2101,13 @@ class QueryImpl : Query
                             }
                         } else if (firstReturn) {
                             // the other side has the column
-                            trace("relation " ~ pi.propertyName ~ " will be loaded later by the reference back");
-                            loadMap.add(pi, ei.getKey(relations[i]), relations[i]);
+                            Variant id = ei.getKey(relations[i]);
+                            if (pi.lazyLoad) {
+                                sess.setLazyReference(pi, relations[i], id);
+                            } else {
+                                trace("relation " ~ pi.propertyName ~ " will be loaded later by the reference back");
+                                loadMap.add(pi, id, relations[i]);
+                            }
                         }
                     }
                 } else if (pi.oneToMany || pi.manyToMany) {
@@ -2450,6 +2466,8 @@ class LazyObjectLoader {
         trace("LazyObjectLoader.load()");
         trace("lazy loading of " ~ pi.referencedEntityName ~ " with id " ~ id.toString);
         SessionImpl session = sess.get();
+        if (pi.columnName is null)
+            return session.loadReferringObject(pi, id);
         Object res = session.loadObject(pi.referencedEntityName, id);
         if (owner !is null && pi.loaderContextFunc !is null && pi.loaderContextFunc(owner) is cast(void*) this)
             session.lazyReferenceLoaded(pi, owner, res);
