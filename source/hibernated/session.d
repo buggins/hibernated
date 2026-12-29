@@ -145,7 +145,20 @@ abstract class Session
     /// Read the persistent state associated with the given identifier into the given transient instance
     void loadObject(Object obj, Variant id);
 
-    /// Re-read the state of the given instance from the underlying database.
+    /**
+     * Re-read the state of the given instance from the underlying database, with its relations: changes that aren't
+     * saved are discarded, also those to `@ManyToOne`, `@OneToOne`, `@OneToMany` and `@ManyToMany` properties (#191).
+     * If that fails, the object stays as it was. (Two exceptions: a lazy property that was assigned the unloaded one of
+     * another object is as stored then, and a class without a default constructor keeps the new simple properties.)
+     *
+     * Related objects that the session already knows keep their simple properties. Those in an eager relation of `obj`
+     * get their own relations read again, as by any query: unsaved changes that `update` would save stay, but objects
+     * added to their `@OneToMany` collections may be gone. The loaded collections that `obj` belongs to by a
+     * `@ManyToOne` property follow it.
+     *
+     * An object that the session doesn't know becomes the session's object for its row, as with `load`. If the session
+     * has another object for that row, only the simple properties are read, and the relations stay as they are.
+     */
 	void refresh(Object obj);
 
     /// Persist the given transient instance, first assigning a generated identifier.
@@ -729,6 +742,9 @@ class SessionImpl : Session {
     private Variant[const PropertyInfo][void*] storedReferences; // foreign keys that the property doesn't show (yet)
     private WaitingReference[][string] referencesLoading; // by the class and key that a query is loading, see startReference
     private void delegate()[] undoSteps; // for what was set in the other objects
+    private Object refreshing; // the object that `refresh` reads again, with changes that aren't saved
+    private bool refreshRead; // its columns were read
+    private Object[][const PropertyInfo] oldOwners; // the objects it referred to before, see moveRefreshedMember
 
     /// A reference to an object that an outer query is loading
     package static struct WaitingReference {
@@ -783,6 +799,43 @@ class SessionImpl : Session {
     /// Whether the current load read `obj` from the database; the others were in the cache before.
     package bool isNew(Object obj) {
         return (cast(void*) obj in newObjects) !is null;
+    }
+
+    /// Whether `refresh` reads `obj` again: the changes to its relations are to be discarded (#191).
+    package bool isRefreshing(Object obj) {
+        return refreshing !is null && obj is refreshing;
+    }
+
+    /// A query returned `obj`, which was in the cache before: whether its columns are to be read again, for `refresh`.
+    /// If the load fails, the properties without a relation get their old values back; see undoOnFailure for the others.
+    package bool startRefresh(const EntityInfo info, Object obj) {
+        if (!isRefreshing(obj) || refreshRead)
+            return false;
+        refreshRead = true;
+        Object old = info.createEntity();
+        if (old is null)
+            return true; // the class has no default constructor
+        void copy(Object to, Object from) {
+            foreach (p; info)
+                if (p.simple || p.embedded)
+                    p.copyFieldFunc(to, from);
+        }
+        copy(old, obj);
+        undoSteps ~= { copy(obj, old); };
+        return true;
+    }
+
+    /// Whether `refresh` read `obj` before, when a query returns it again: with more than one row for the key, as is possible on
+    /// ClickHouse, the first one counts, or the references would come from another row than the columns.
+    package bool isRefreshed(Object obj, bool firstReturn) {
+        return !firstReturn && isRefreshing(obj);
+    }
+
+    /// Before `refresh` reads the `@ManyToMany` collection `p` of `obj` again: its links count as unknown, or an array
+    /// whose stored links are the known ones would keep its changes.
+    package void discardLinks(const PropertyInfo p, Object obj) {
+        undoOnFailure(p, obj);
+        forgetKnownLinks(p, obj);
     }
 
     /// Whether the current load comes across `obj` for the first time, as a query may return an object many times.
@@ -1086,6 +1139,11 @@ class SessionImpl : Session {
 
     /// Read the persistent state associated with the given identifier into the given transient instance
     Object getObject(const EntityInfo info, Object obj, Variant id) {
+        return createKeyQuery(info, id).uniqueResult(obj);
+    }
+
+    /// The query for the object with the key `id`
+    private Query createKeyQuery(const EntityInfo info, Variant id) {
         if (info.getKeyProperty().relation == RelationType.Embedded) {
             auto embeddedEntityInfo = info.getKeyProperty().referencedEntity;
             string hql = "FROM " ~ info.name ~ " WHERE ";
@@ -1104,13 +1162,10 @@ class SessionImpl : Session {
                         propertyInfo.propertyName,
                         embeddedEntityInfo.getPropertyValue(id.get!Object, propertyInfo.propertyName));
             }
-            Object res = q.uniqueResult(obj);
-            return res;
+            return q;
         } else {
             string hql = "FROM " ~ info.name ~ " WHERE " ~ info.getKeyProperty().propertyName ~ "=:Id";
-            Query q = createQuery(hql).setParameter("Id", id);
-            Object res = q.uniqueResult(obj);
-            return res;
+            return createQuery(hql).setParameter("Id", id);
         }
     }
 
@@ -1122,12 +1177,151 @@ class SessionImpl : Session {
         return res;
     }
 
-    /// Re-read the state of the given instance from the underlying database.
+    /// Re-read the state of the given instance from the underlying database, with its relations (#191).
     override void refresh(Object obj) {
+        checkClosed();
         auto info = metaData.findEntityForObject(obj);
-        string query = metaData.generateFindByPkForEntity(dialect, info);
         enforceHelper!TransientObjectException(info.isKeySet(obj), "Cannot refresh entity " ~ info.name ~ ": no Id specified");
         Variant id = info.getKey(obj);
+        Object cached = peekFromCache(info.name, id);
+        if (cached is null) {
+            id = getStoredKey(info, id);
+            cached = peekFromCache(info.name, id);
+        }
+        if (cached !is null && cached !is obj) {
+            refreshColumns(info, obj, id); // a query would return the other object, maybe with unsaved changes
+            return;
+        }
+        // An object from elsewhere: the session's from now on, unless this fails
+        const bool added = cached is null;
+        const bool wasKnown = (cast(void*) obj in knownLinks) !is null;
+        void takeBack() {
+            if (!added)
+                return;
+            if (peekFromCache(info.name, id) is obj)
+                getCache(info.name).items.remove(normalize(id));
+            if (!wasKnown)
+                knownLinks.remove(cast(void*) obj);
+        }
+        if (added)
+            putToCache(info.name, id, obj);
+        scope(failure) takeBack();
+        Object[] found;
+        {
+            refreshing = obj;
+            refreshRead = false;
+            scope(exit) {
+                refreshing = null;
+                oldOwners = null;
+            }
+            foreach (p; info)
+                if (p.manyToOne && isTracked(p) && memberCollections(p).length > 0) // part of the key can't change
+                    oldOwners[p] = getKnownOwners(p, obj);
+            found = (cast(QueryImpl) createKeyQuery(info, id)).listObjects(obj); // maybe more than one row on ClickHouse
+        }
+        enforceHelper!ObjectNotFoundException(found.length > 0, "Entity " ~ info.name ~ " with id " ~ to!string(id) ~ " not found");
+        if (found[0] !is obj) {
+            // the session has another object for the row, with a key that isn't written like the one in obj
+            takeBack();
+            refreshColumns(info, obj, id);
+        }
+    }
+
+    /// The `@OneToMany` collections whose members are the objects that refer to their owner by `p`
+    private static const(PropertyInfo)[] memberCollections(const PropertyInfo p) {
+        const(PropertyInfo)[] res;
+        foreach (collection; p.referencedEntity)
+            if (collection.oneToMany && collection.referencedProperty is p)
+                res ~= collection;
+        return res;
+    }
+
+    /// The objects in the session that `obj` refers to by the `@ManyToOne` property `p`, in the object and in the
+    /// database, without loading them: none, one, or two if there is an unsaved change.
+    private Object[] getKnownOwners(const PropertyInfo p, Object obj) {
+        Object[] res;
+        if (p.isLoadedFunc is null || p.isLoadedFunc(obj)) {
+            if (Object value = p.getObjectFunc(obj))
+                res ~= value;
+        }
+        Reference* known = getKnownReference(p, obj);
+        if (known !is null && known.id.hasValue) {
+            Object value = peekSpelled(p.referencedEntity, known.id);
+            if (value !is null && !(res.length > 0 && res[0] is value))
+                res ~= value;
+        }
+        return res;
+    }
+
+    /// `peekFromCache` for a foreign key, which may be spelled differently than the key where the database ignores
+    /// case: only the database knows which key it is then.
+    private Object peekSpelled(const EntityInfo info, Variant foreignKey) {
+        Object res = peekFromCache(info.name, foreignKey);
+        if (res !is null || foreignKey.type != typeid(string) || getCache(info.name).items.length == 0)
+            return res;
+        return peekFromCache(info.name, getStoredKey(info, foreignKey));
+    }
+
+    /// The key of the row that the database finds for the string `id`: it may be spelled differently where the database
+    /// ignores case. Keys of other types are returned as they are, as is `id` if there is no row.
+    private Variant getStoredKey(const EntityInfo info, Variant id) {
+        if (id.type != typeid(string))
+            return id;
+        const name = info.keyProperty.propertyName;
+        Variant[][] rows = createQuery("SELECT a." ~ name ~ " FROM " ~ info.name ~ " AS a WHERE a." ~ name ~ "=:Id")
+            .setParameter("Id", id).listRows();
+        return rows.length > 0 ? rows[0][0] : id;
+    }
+
+    /// Whether `a` and `b` are objects for the same row. The parts of an `@EmbeddedId` are compared one by one, as its
+    /// class may have no `opEquals`.
+    private static bool isSameRow(const EntityInfo info, Object a, Object b) {
+        if (a is b)
+            return true;
+        if (a is null || b is null || !info.isKeySet(a) || !info.isKeySet(b))
+            return false;
+        const key = info.keyProperty;
+        if (!key.embedded)
+            return keyText(info.getKey(a)) == keyText(info.getKey(b));
+        Object keyA = key.getObjectFunc(a);
+        Object keyB = key.getObjectFunc(b);
+        foreach (part; key.referencedEntity)
+            if (keyText(part.getFunc(keyA)) != keyText(part.getFunc(keyB)))
+                return false;
+        return true;
+    }
+
+    /// After the object of `refresh` was read again: it belongs to the loaded `@OneToMany` collections of the objects it
+    /// refers to, and no longer to those of the ones it referred to before.
+    package void moveRefreshedMember() {
+        import std.algorithm : canFind, filter;
+        import std.array : array;
+        foreach (p, old; oldOwners) {
+            // the row counts: without a usable toHash of the key's class, the collection may hold another object for it
+            bool isMember(Object o) { return isSameRow(p.entity, o, refreshing); }
+            Object[] owners = getKnownOwners(p, refreshing); // the same in the object and in the database now
+            foreach (collection; memberCollections(p)) {
+                void change(Object owner, bool member) {
+                    if (collection.isLoadedFunc !is null && !collection.isLoadedFunc(owner))
+                        return;
+                    Object[] members = collection.getCollectionFunc(owner);
+                    if (members.canFind!(o => isMember(o)) == member)
+                        return;
+                    undoOnFailure(collection, owner);
+                    collection.setCollectionFunc(owner, member ? members ~ refreshing : members.filter!(o => !isMember(o)).array);
+                }
+                foreach (owner; old)
+                    if (!owners.canFind!(o => isSameRow(p.referencedEntity, o, owner))) // maybe from before `clear`
+                        change(owner, false);
+                foreach (owner; owners)
+                    change(owner, true);
+            }
+        }
+    }
+
+    /// Reads the properties of `obj` that aren't relations again.
+    private void refreshColumns(const EntityInfo info, Object obj, Variant id) {
+        string query = metaData.generateFindByPkForEntity(dialect, info);
         trace("refresh query: " ~ query);
         PreparedStatement stmt = prepareStatement(query);
         scope(exit) closeStatement(stmt);
@@ -1829,12 +2023,16 @@ class QueryImpl : Query
                 Variant key = from.entity.getKeyFromColumns(r, from.startColumn);
                 //trace("key is " ~ key.toString);
                 row = sess.peekFromCache(from.entity.name, key);
+                if (row is null && i == 0 && objectContainer !is null && sess.isRefreshing(objectContainer))
+                    row = objectContainer; // in the cache, but not found with this key
                 if (row is null) {
                     //trace("row not found in cache");
                     row = (objectContainer !is null && i == 0) ? objectContainer : from.entity.createEntity();
                     //trace("reading all columns");
                     sess.metaData.readAllColumns(row, r, from.startColumn);
                     sess.addLoadedObject(from.entity, key, row);
+                } else if (sess.startRefresh(from.entity, row)) {
+                    sess.metaData.readAllColumns(row, r, from.startColumn);
                 }
             }
             relations[i] = row;
@@ -1847,10 +2045,13 @@ class QueryImpl : Query
             FromClauseItem from = query.select[i].from;
             auto ei = from.entity;
             const bool firstReturn = sess.isFirstReturn(relations[i]);
+            if (sess.isRefreshed(relations[i], firstReturn))
+                continue;
+            const bool discardChanges = firstReturn && sess.isRefreshing(relations[i]);
             for (int j=0; j<ei.length; j++) {
                 auto pi = ei[j];
                 if (pi.oneToOne || pi.manyToOne) {
-                    if (sess.isChanged(pi, relations[i])) {
+                    if (!discardChanges && sess.isChanged(pi, relations[i])) {
                         const int column = from.startColumn + pi.columnOffset;
                         sess.setStoredReference(pi, relations[i], r.isNull(column) ? Variant.init : r.getVariant(column));
                         continue; // keep the change, `update` is to save it (#184)
@@ -1899,8 +2100,10 @@ class QueryImpl : Query
                     Variant id = ei.getKey(relations[i]);
                     if (pi.manyToMany) {
                         const bool isNew = sess.isNew(relations[i]);
-                        if (!firstReturn || (!isNew && !sess.isUnchanged(pi, relations[i], id)))
+                        if (!firstReturn || (!isNew && !discardChanges && !sess.isUnchanged(pi, relations[i], id)))
                             continue; // done, or keep the changes, `update` is to save them (#184)
+                        if (discardChanges && !isNew)
+                            sess.discardLinks(pi, relations[i]);
                         if (!pi.lazyLoad) {
                             if (!isNew) // new ones are scheduled, see addLoadedObject
                                 sess.addArrayToLoad(pi, id, relations[i]);
@@ -1910,6 +2113,8 @@ class QueryImpl : Query
                     if (pi.lazyLoad) {
                         // lazy load
                         trace("creating lazy loader for " ~ from.pathString ~ "." ~ pi.propertyName ~ " by FK " ~ id.toString);
+                        if (discardChanges && pi.oneToMany)
+                            sess.undoOnFailure(pi, relations[i]); // it may have members that aren't saved
                         sess.setLazyCollection(pi, relations[i], id);
                     } else {
                         // delayed load
@@ -2132,7 +2337,7 @@ class QueryImpl : Query
                             sess.setReference(pi, obj, members.length > 0 ? members[0] : null);
                             continue;
                         }
-                        if (members.length == 0) // nothing is stored
+                        if (members.length == 0 && !sess.isRefreshing(obj)) // nothing is stored
                             members = sess.unsavedMembers(pi, obj);
                         sess.undoOnFailure(pi, obj);
                         pi.setCollectionFunc(obj, members);
@@ -2184,7 +2389,10 @@ class QueryImpl : Query
         }
         if (outermost)
             loadArrays();
-        if (placeFirstObjectHere !is null && res.length > 0 && res[0] !is placeFirstObjectHere) {
+        if (placeFirstObjectHere !is null && sess.isRefreshing(placeFirstObjectHere)) {
+            if (res.length > 0 && res[0] is placeFirstObjectHere)
+                sess.moveRefreshedMember();
+        } else if (placeFirstObjectHere !is null && res.length > 0 && res[0] !is placeFirstObjectHere) {
             // the session knew the object: after its relations were read again, the caller's object becomes a copy
             const entity = query.select[0].from.entity;
             entity.copyAllProperties(placeFirstObjectHere, res[0]);

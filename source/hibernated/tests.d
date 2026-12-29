@@ -2312,6 +2312,91 @@ version (unittest) {
         @OneToOne("badge") KeepOwner owner;
     }
 
+    // for refresh (#191)
+    @Entity
+    static class KeepBox {
+        @Id long id;
+        int n;
+        @ManyToOne @JoinColumn("role_fk") KeepRole role;
+        LazyCollection!KeepItem items;
+    }
+
+    @Entity
+    static class KeepItem {
+        @Id long id;
+        int n;
+        KeepBox box;
+    }
+
+    @Entity
+    static class KeepNamed {
+        @Id long id;
+        int n;
+        this(long id) { this.id = id; }
+    }
+
+    // The unit test creates their tables so that keys ignore the case.
+    @Entity
+    static class KeepCity {
+        @Id string name;
+        int n;
+        KeepHouse[] houses;
+        @ManyToMany KeepTag[] tags;
+        @OneToMany("city") KeepStreet[] streets;
+    }
+
+    @Embeddable
+    static class KeepStreetId {
+        string cityName;
+        int streetNo;
+        override bool opEquals(Object o) const {
+            auto id = cast(KeepStreetId) o;
+            return id !is null && cityName == id.cityName && streetNo == id.streetNo;
+        }
+        override size_t toHash() const @safe nothrow {
+            return streetNo;
+        }
+    }
+
+    @Entity
+    static class KeepStreet {
+        @EmbeddedId KeepStreetId streetId;
+        int n;
+        @ManyToOne @JoinColumn("city_name") Lazy!KeepCity city; // a column of the key
+    }
+
+    // A key class without toHash: the session doesn't find its objects by the key
+    @Embeddable
+    static class KeepLineId {
+        long billNo;
+        int lineNo;
+        override bool opEquals(Object o) const {
+            auto id = cast(KeepLineId) o;
+            return id !is null && billNo == id.billNo && lineNo == id.lineNo;
+        }
+    }
+
+    @Entity
+    static class KeepLine {
+        @EmbeddedId KeepLineId lineId;
+        int n;
+        @ManyToOne @JoinColumn("bill_fk") KeepBill bill;
+    }
+
+    @Entity
+    static class KeepBill {
+        @Id long id;
+        int n;
+        @OneToMany("bill") KeepLine[] lines;
+    }
+
+    @Entity
+    static class KeepHouse {
+        @Id long id;
+        int n;
+        @ManyToOne @JoinColumn("city_fk") Lazy!KeepCity city;
+    }
+
     @Entity
     static class KeepTeam {
         @Id long id;
@@ -2333,7 +2418,7 @@ unittest {
     import std.array : array, join;
     import std.exception : assertThrown;
     EntityMetaData schema = new SchemaInfoImpl!(KeepUser, KeepRole, KeepTag, KeepTeam, KeepOwner, KeepBadge, KeepPageId, KeepPage, KeepBook,
-            StaleTeam, StaleRole, StaleUser);
+            StaleTeam, StaleRole, StaleUser, KeepBox, KeepItem, KeepNamed, KeepCity, KeepHouse, KeepLineId, KeepLine, KeepBill, KeepStreetId, KeepStreet);
     DataSource ds = getUnitTestDataSource();
     if (ds is null)
         return; // DB tests disabled
@@ -2711,6 +2796,285 @@ unittest {
         execute(sess, "ALTER TABLE " ~ table ~ " RENAME TO table_away");
         assertThrown!Exception(sess.createQuery(hql).listObjects());
         execute(sess, "ALTER TABLE table_away RENAME TO " ~ table);
+    }
+    foreach (loaded; [true, false]) {
+        run((sess, u) {
+            // refresh discards the changes, also when what is stored was changed (#191)
+            change(sess, u, 2);
+            sess.refresh(u);
+            assert(state(u) == "1 1 1 1" && u.name == "old");
+            change(sess, u, 2);
+            changeStored(sess, 3);
+            sess.refresh(u);
+            assert(state(u) == "3 3 3 3" && u.name == "old");
+            assert(sess.get!KeepUser(1L) is u);
+            sess.update(u);
+            assert(stored(sess) == "3 3 3 3");
+            u.main = null;
+            u.second = cast(KeepRole) null;
+            u.roles = (KeepRole[]).init;
+            u.tags = null;
+            sess.refresh(u);
+            assert(state(u) == "3 3 3 3");
+            // changed in place
+            u.roles.get()[0] = sess.get!KeepRole(2L);
+            u.tags[0] = sess.get!KeepTag(2L);
+            sess.refresh(u);
+            assert(state(u) == "3 3 3 3");
+            // and queries know what it read
+            changeStored(sess, 1);
+            query(sess, u);
+            assert(state(u) == "1 1 1 1");
+        }, loaded);
+        run((sess, u) {
+            // an object the session doesn't know becomes the session's one
+            change(sess, u, 2);
+            sess.clear();
+            sess.refresh(u);
+            assert(state(u) == "1 1 1 1" && u.name == "old" && sess.get!KeepUser(1L) is u);
+            // with another object for the row: only the simple properties
+            auto copy = new KeepUser();
+            copy.id = 1;
+            u.name = "new";
+            sess.refresh(copy);
+            assert(copy.name == "old" && u.name == "new" && sess.get!KeepUser(1L) is u && copy.main is null);
+            // no such row
+            execute(sess, "DELETE FROM keep_user WHERE id=1");
+            assertThrown!ObjectNotFoundException(sess.refresh(u));
+            assert(u.name == "new" && u.main.id == 1 && u.tags.length == 1);
+        }, loaded);
+    }
+    run((sess, u) {
+        // refresh discards the unloaded reference and collection of another object, too
+        auto other = sess.get!KeepUser(2L);
+        u.second = other.second;
+        u.roles = other.roles;
+        sess.refresh(u);
+        assert(state(u) == "1 1 1 1" && state(other) == "2 2 2 2");
+    }, false);
+    run((sess, u) {
+        // the loaded @OneToMany arrays follow a refreshed member
+        auto t1 = sess.get!KeepTeam(1L);
+        auto t2 = sess.get!KeepTeam(2L);
+        auto other = t2.members[0];
+        assert(t1.members == [u] && other.id == 2);
+        execute(sess, "UPDATE keep_user SET keep_team_fk=2 WHERE id=1");
+        sess.refresh(u);
+        assert(u.team is t2 && t1.members.length == 0 && t2.members == [other, u]);
+        sess.refresh(u);
+        assert(t2.members == [other, u]);
+        // an unsaved move is discarded
+        u.team = t1;
+        t2.members = [other];
+        t1.members = [u];
+        sess.refresh(u);
+        assert(u.team is t2 && t1.members.length == 0 && t2.members == [other, u]);
+        execute(sess, "UPDATE keep_user SET keep_team_fk=NULL WHERE id=1");
+        sess.refresh(u);
+        assert(u.team is null && t2.members == [other]);
+        // removed from the object, and moved in the database
+        execute(sess, "UPDATE keep_user SET keep_team_fk=1 WHERE id=1");
+        sess.refresh(u);
+        assert(t1.members == [u]);
+        u.team = null;
+        execute(sess, "UPDATE keep_user SET keep_team_fk=2 WHERE id=1");
+        sess.refresh(u);
+        assert(u.team is t2 && t1.members.length == 0 && t2.members == [other, u]);
+        execute(sess, "UPDATE keep_user SET keep_team_fk=NULL WHERE id=1");
+        sess.refresh(u);
+        // the array of the refreshed object itself: without members that aren't saved
+        other.team = null;
+        auto added = new KeepUser();
+        added.team = t1;
+        t1.members = [added];
+        t2.members = null;
+        sess.refresh(t1);
+        sess.refresh(t2);
+        assert(t1.members.length == 0 && t2.members == [other] && other.team is null);
+    });
+    run((sess, u) {
+        // the array of an object from before clear, for the same row and for another one
+        auto old = u.team;
+        sess.clear();
+        sess.refresh(u);
+        assert(u.team !is old && u.team.id == 1 && u.team.members == [u] && old.members == [u]);
+        u.team = old;
+        sess.clear();
+        execute(sess, "UPDATE keep_user SET keep_team_fk=2 WHERE id=1");
+        sess.refresh(u);
+        assert(u.team.id == 2 && old.members.length == 0);
+    });
+    run((sess, u) {
+        // both sides of a @OneToOne
+        execute(sess, "DELETE FROM keep_owner", "DELETE FROM keep_badge",
+            "INSERT INTO keep_badge (id, color) VALUES (1, 1), (2, 2)", "INSERT INTO keep_owner (id, age, badge_fk) VALUES (1, 20, 1)");
+        auto owner = sess.get!KeepOwner(1L);
+        auto b1 = owner.badge;
+        auto b2 = sess.get!KeepBadge(2L);
+        owner.age = 21;
+        owner.badge = b2;
+        b1.owner = null;
+        sess.refresh(owner);
+        sess.refresh(b1);
+        assert(owner.age == 20 && owner.badge is b1 && b1.owner is owner && b2.owner is null);
+    });
+    void failingRefresh(Session sess, Object obj, string table) {
+        execute(sess, "ALTER TABLE " ~ table ~ " RENAME TO table_away");
+        assertThrown!Exception(sess.refresh(obj));
+        execute(sess, "ALTER TABLE table_away RENAME TO " ~ table);
+    }
+    run((sess, u) {
+        // a loaded lazy @OneToMany collection keeps its unsaved member when refresh fails, and loses it otherwise
+        execute(sess, "DELETE FROM keep_item", "DELETE FROM keep_box", "INSERT INTO keep_box (id, n, role_fk) VALUES (1, 1, 1)",
+            "INSERT INTO keep_item (id, n, keep_box_fk) VALUES (1, 1, 1)");
+        auto box = sess.get!KeepBox(1L);
+        box.items = box.items.get() ~ new KeepItem();
+        execute(sess, "UPDATE keep_box SET role_fk=3");
+        failingRefresh(sess, box, "keep_role");
+        assert(box.items.loaded && box.items.length == 2 && box.role.id == 1);
+        sess.refresh(box);
+        assert(box.items.length == 1 && box.role.id == 3);
+    });
+    run((sess, u) {
+        // a class without a default constructor
+        execute(sess, "DELETE FROM keep_named");
+        auto named = new KeepNamed(1);
+        named.n = 1;
+        sess.save(named);
+        named.n = 2;
+        sess.refresh(named);
+        assert(named.n == 1);
+        // two rows with the key, as is possible on ClickHouse
+        execute(sess, "DROP TABLE keep_named", "CREATE TABLE keep_named (id INTEGER, n INTEGER)", "INSERT INTO keep_named (id, n) VALUES (1, 3), (1, 3)");
+        sess.refresh(named);
+        assert(named.n == 3);
+    });
+    run((sess, u) {
+        // keys that ignore the case
+        execute(sess, "DROP TABLE keep_house", "DROP TABLE keep_city",
+            "CREATE TABLE keep_city (name TEXT COLLATE NOCASE PRIMARY KEY, n INTEGER)",
+            "CREATE TABLE keep_house (id INTEGER PRIMARY KEY, n INTEGER, city_fk TEXT COLLATE NOCASE)",
+            "INSERT INTO keep_city (name, n) VALUES ('Aa', 1), ('Bb', 2)", "INSERT INTO keep_house (id, n, city_fk) VALUES (1, 1, 'aA')");
+        auto aa = sess.get!KeepCity("Aa");
+        auto bb = sess.get!KeepCity("Bb");
+        auto house = sess.get!KeepHouse(1L);
+        foreach (load; [true, false]) {
+            assert(!load || house.city.get() is aa);
+            sess.refresh(house); // it stays in the array
+            assert(aa.houses == [house] && bb.houses.length == 0);
+        }
+        foreach (load; [true, false]) {
+            assert(!load || house.city.get() is aa);
+            execute(sess, "UPDATE keep_house SET city_fk='bB'");
+            sess.refresh(house);
+            assert(aa.houses.length == 0 && bb.houses == [house]);
+            execute(sess, "UPDATE keep_house SET city_fk='aA'");
+            sess.refresh(house);
+            assert(aa.houses == [house] && bb.houses.length == 0);
+        }
+        // a reference that is part of the key
+        execute(sess, "DROP TABLE keep_street", "CREATE TABLE keep_street (city_name TEXT COLLATE NOCASE, street_no INTEGER, n INTEGER)",
+            "INSERT INTO keep_street (city_name, street_no, n) VALUES ('aA', 1, 1)");
+        sess.clear();
+        aa = sess.get!KeepCity("Aa");
+        assert(aa.streets.length == 1);
+        auto street = aa.streets[0];
+        assert(street.city.get() is aa);
+        sess.refresh(street);
+        assert(aa.streets == [street]);
+        house = aa.houses[0];
+        // another object for a row that the session knows by another spelling: only the stored simple properties
+        aa.n = 99;
+        auto copy = new KeepCity();
+        copy.name = "aa";
+        sess.refresh(copy);
+        assert(copy.n == 1 && copy.houses.length == 0 && aa.n == 99 && sess.get!KeepCity("Aa") is aa);
+        assert(sess.get!KeepCity("aa") is aa);
+        // references that are spelled like the key of the copy still are to the session's object
+        execute(sess, "UPDATE keep_house SET city_fk='aa'");
+        sess.refresh(copy);
+        assert(house.city.get() is aa);
+        // a failure leaves the object as it was, and with it its links, whatever the spelling
+        execute(sess, "INSERT INTO keep_city_keep_tags (keep_city_fk, keep_tag_fk) VALUES ('Aa', 1)");
+        sess.clear();
+        copy.name = "aa";
+        copy.n = 5;
+        copy.tags = [sess.get!KeepTag(1L)];
+        failingRefresh(sess, copy, "keep_tag");
+        assert(copy.name == "aa" && copy.n == 5 && copy.tags.length == 1);
+        copy.name = "Aa";
+        sess.update(copy);
+        sess.clear();
+        assert(sess.get!KeepCity("Aa").tags.length == 1);
+        // without one, it's the session's object with the stored spelling
+        sess.clear();
+        copy.name = "aa";
+        sess.refresh(copy);
+        assert(copy.name == "Aa" && copy.houses.length == 1 && sess.get!KeepCity("Aa") is copy);
+        assert((cast(SessionImpl) sess).peekFromCache("KeepCity", Variant("aa")) is null);
+    });
+    run((sess, u) {
+        // two different rows with the key: everything comes from the same one
+        execute(sess, "DROP TABLE keep_box", "CREATE TABLE keep_box (id INTEGER, n INTEGER, role_fk INTEGER)", "INSERT INTO keep_box (id, n, role_fk) VALUES (1, 1, 1)");
+        auto roles = [sess.get!KeepRole(1L), sess.get!KeepRole(2L)];
+        auto box = sess.get!KeepBox(1L);
+        execute(sess, "INSERT INTO keep_box (id, n, role_fk) VALUES (1, 2, 2)");
+        sess.refresh(box);
+        assert(box.n == box.role.id && roles[box.n - 1] is box.role);
+    });
+    run((sess, u) {
+        // the same when the query for a relation, here the members of the new team, returns the rows again
+        execute(sess, "ALTER TABLE keep_user RENAME TO keep_user_old", "CREATE TABLE keep_user AS SELECT * FROM keep_user_old",
+            "UPDATE keep_user SET keep_team_fk=2 WHERE id=1",
+            "INSERT INTO keep_user (id, name, main_fk, second_fk, keep_team_fk) VALUES (1, 'two', 2, 2, 2)");
+        scope(exit) execute(sess, "DROP TABLE keep_user", "ALTER TABLE keep_user_old RENAME TO keep_user");
+        auto role2 = sess.get!KeepRole(2L);
+        sess.refresh(u);
+        const long role = u.name == "two" ? 2 : 1;
+        assert(u.main.id == role && u.second.get().id == role && u.team.id == 2 && role2.id == 2);
+    }, false);
+    run((sess, u) {
+        // the array holds another object for the row of the refreshed one, which the session doesn't find by its key
+        execute(sess, "INSERT INTO keep_bill (id, n) VALUES (1, 1)", "INSERT INTO keep_line (bill_no, line_no, n, bill_fk) VALUES (1, 1, 1, 1)");
+        auto bill = sess.get!KeepBill(1L);
+        assert(bill.lines.length == 1);
+        auto line = new KeepLine();
+        line.lineId = new KeepLineId();
+        line.lineId.billNo = 1;
+        line.lineId.lineNo = 1;
+        sess.refresh(line);
+        assert(line.n == 1 && line.bill is bill && bill.lines.length == 1);
+        // a failure leaves it as it was, too
+        sess.clear();
+        execute(sess, "UPDATE keep_line SET n=2");
+        failingRefresh(sess, line, "keep_bill");
+        assert(line.n == 1 && line.bill is bill);
+    });
+    foreach (table; ["keep_role", "keep_tag"]) {
+        run((sess, u) {
+            // an object that the session doesn't know stays as it was, too, and unknown
+            change(sess, u, 2);
+            auto tags = u.tags;
+            sess.clear();
+            failingRefresh(sess, u, table);
+            assert(u.name == "new" && u.main.id == 2 && u.second.get().id == 2 && u.tags is tags && u.roles.get()[0].id == 2);
+            assert(sess.get!KeepUser(1L) !is u);
+        });
+    }
+    foreach (table; ["keep_role", "keep_tag", "keep_tag_keep_users", "keep_team"]) {
+        run((sess, u) {
+            // a refresh that fails leaves the object as it was, with its unsaved changes
+            change(sess, u, 2);
+            auto team = u.team;
+            execute(sess, "INSERT INTO keep_role (id, name) VALUES (4, 'r')", "INSERT INTO keep_tag (id, name) VALUES (4, 't')",
+                "INSERT INTO keep_team (id, name) VALUES (4, 't')", "UPDATE keep_user SET keep_team_fk=4 WHERE id=1");
+            changeStored(sess, 4);
+            failingRefresh(sess, u, table);
+            assert(u.name == "new" && state(u) == "2 2 2 2" && u.team is team && team.members == [u]);
+            assert(sess.get!KeepUser(1L) is u && u.name == "new" && state(u) == "2 2 2 2");
+            sess.update(u);
+            assert(stored(sess) == "2 2 24 24"); // links added elsewhere stay
+        });
     }
     run((sess, u) {
         // the array of tags is set, then role 2 of user 2, who has the new tag, can't be loaded; u.second isn't loaded
