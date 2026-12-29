@@ -743,17 +743,11 @@ class SessionImpl : Session {
     private bool[void*] newObjects; // the same, by address
     private bool[void*] returnedObjects; // the ones a query returned so far, new or not
     private Variant[const PropertyInfo][void*] storedReferences; // foreign keys that the property doesn't show (yet)
-    private WaitingReference[][string] referencesLoading; // by the class and key that a query is loading, see startReference
+    private Object[string] resolvedReferences; // the objects that foreign keys led to, see resolveReference
     private void delegate()[] undoSteps; // for what was set in the other objects
     private Object refreshing; // the object that `refresh` reads again, with changes that aren't saved
     private bool refreshRead; // its columns were read
     private Object[][const PropertyInfo] oldOwners; // the objects it referred to before, see moveRefreshedMember
-
-    /// A reference to an object that an outer query is loading
-    package static struct WaitingReference {
-        const(PropertyInfo) property;
-        Object obj;
-    }
 
     private static struct LoadedObject {
         string entityName;
@@ -777,7 +771,7 @@ class SessionImpl : Session {
             newObjects = null;
             returnedObjects = null;
             storedReferences = null;
-            referencesLoading = null;
+            resolvedReferences = null;
             undoSteps = null;
         }
     }
@@ -849,31 +843,16 @@ class SessionImpl : Session {
         return true;
     }
 
-    private static string loadingName(const PropertyInfo p, Variant key) {
-        return p.referencedEntity.name ~ ":" ~ keyText(key);
+    /// The foreign key `key` of the reference `p` leads to `value`, `null` if there is no such row.
+    package void resolveReference(const PropertyInfo p, Variant key, Object value) {
+        resolvedReferences[p.referencedEntity.name ~ ":" ~ keyText(key)] = value;
     }
 
-    /// Before a query loads the object with the key `key` for the reference `p` of `objects`. Returns false if an outer
-    /// query is loading it: that one sets the references. Without this, a foreign key that is spelled differently than
-    /// the key, where the database ignores case, would be loaded again and again: it isn't found in the cache.
-    package bool startReference(const PropertyInfo p, Variant key, Object[] objects) {
-        const name = loadingName(p, key);
-        if (auto waiting = name in referencesLoading) {
-            foreach (obj; objects)
-                *waiting ~= WaitingReference(p, obj);
-            return false;
-        }
-        referencesLoading[name] = null;
-        return true;
-    }
-
-    /// The object with the key `key` was loaded, `null` if there is none: sets the references that waited for it.
-    package void finishReference(const PropertyInfo p, Variant key, Object value) {
-        const name = loadingName(p, key);
-        auto waiting = referencesLoading[name];
-        referencesLoading.remove(name);
-        foreach (ref reference; waiting)
-            setReference(reference.property, reference.obj, value);
+    /// What the current load found for the foreign key `key` of the reference `p`; `null` if it didn't look for it yet.
+    /// Without this, a foreign key that is spelled differently than the key, where the database ignores case, would be
+    /// loaded again and again: it isn't found in the cache.
+    package Object* getResolvedReference(const PropertyInfo p, Variant key) {
+        return p.referencedEntity.name ~ ":" ~ keyText(key) in resolvedReferences;
     }
 
     /// The row of `obj` has the foreign key `id` for the reference `p`, which keeps an unsaved change or is set later.
@@ -2148,18 +2127,25 @@ class QueryImpl : Query
         return listObjects(null);
 	}
 
-    /// Loads the `@ManyToMany` arrays of the objects read by this query and by those for their relations. The objects
-    /// in the arrays may have arrays, too: these are loaded next, not recursively, as links can form long chains.
-    private void loadArrays() {
-        while (PropertyLoadMap arrays = sess.takeArraysToLoad()) {
-            foreach (pi; arrays.keys)
-                loadArrays(pi, arrays[pi]);
+    /// Loads the relations in `loadMap`, those of the objects that this reads, and so on: one after another, not
+    /// recursively, as relations can form long chains (#200). With `arrays`, for the outermost query, also the
+    /// `@ManyToMany` arrays of all these objects.
+    private void loadRelations(PropertyLoadMap loadMap, bool arrays) {
+        while (true) {
+            while (loadMap.length > 0)
+                delayedLoadRelations(loadMap);
+            PropertyLoadMap toLoad = arrays ? sess.takeArraysToLoad() : null;
+            if (toLoad is null)
+                return;
+            foreach (pi; toLoad.keys)
+                loadArrays(pi, toLoad[pi], loadMap);
         }
     }
 
     /// Loads the `@ManyToMany` array `pi` of the objects in `map` through the join table (#97). The property may exist
-    /// on one side only, so the other entity can't be queried by it.
-    private void loadArrays(const PropertyInfo pi, PropertyLoadItem map) {
+    /// on one side only, so the other entity can't be queried by it. The relations of the objects in the arrays are added
+    /// to `loadMap`.
+    private void loadArrays(const PropertyInfo pi, PropertyLoadItem map, PropertyLoadMap loadMap) {
         import std.range : chunks;
         enum maxKeys = 500; // in one statement: databases limit the number of parameters and the length
 
@@ -2200,7 +2186,7 @@ class QueryImpl : Query
             QueryImpl q = cast(QueryImpl) sess.createQuery("FROM " ~ other.name ~ " WHERE "
                     ~ other.keyProperty.propertyName ~ " IN (" ~ createCommaSeparatedKeyList(keys) ~ ")");
             q.timeout = timeout;
-            list ~= q.listObjects(null);
+            list ~= q.readObjects(null, loadMap);
         }
         Object[string] others;
         foreach (obj; list)
@@ -2301,9 +2287,8 @@ class QueryImpl : Query
         return res;
     }
 
+    /// Loads the relations in `loadMap`, which then holds those of the objects that were read.
     private void delayedLoadRelations(PropertyLoadMap loadMap) {
-        loadMap = new PropertyLoadMap(loadMap);
-
         auto types = loadMap.keys;
         trace("delayedLoadRelations " ~ to!string(loadMap.length));
 
@@ -2321,18 +2306,15 @@ class QueryImpl : Query
                     Variant[] unknownKeys;
                     Object[] list = sess.lookupCache(pi.referencedEntity.name, map.keys, unknownKeys);
                     Variant[] keysToLoad;
-                    foreach (key; unknownKeys) {
-                        if (sess.startReference(pi, key, map[key].list))
+                    foreach (key; unknownKeys)
+                        if (sess.getResolvedReference(pi, key) is null)
                             keysToLoad ~= key;
-                        else
-                            map.map.remove(key);
-                    }
                     if (keysToLoad.length > 0) {
                         string hql = "FROM " ~ pi.referencedEntity.name ~ " WHERE " ~ pi.referencedEntity.keyProperty.propertyName ~ " IN (" ~ createCommaSeparatedKeyList(keysToLoad) ~ ")";
                         trace("delayedLoadRelations: loading " ~ pi.propertyName ~ " HQL: " ~ hql);
                         QueryImpl q = cast(QueryImpl)sess.createQuery(hql);
                         q.timeout = timeout;
-                        Object[] fromDB = q.listObjects(null, loadMap);
+                        Object[] fromDB = q.readObjects(null, loadMap);
                         list ~= fromDB;
                         trace("delayedLoadRelations: objects loaded " ~ to!string(fromDB.length));
                     } else {
@@ -2355,11 +2337,15 @@ class QueryImpl : Query
                             if (Object* rel = ownKey in found)
                                 found[key] = *rel;
                     }
-                    foreach (key, ref item; map.map)
-                        foreach (obj; item.list)
-                            sess.setReference(pi, obj, found.get(keyText(key), null)); // null: the referenced row doesn't exist
                     foreach (key; keysToLoad)
-                        sess.finishReference(pi, key, found.get(keyText(key), null));
+                        sess.resolveReference(pi, key, found.get(keyText(key), null)); // null: the row doesn't exist
+                    foreach (key, ref item; map.map) {
+                        Object* rel = keyText(key) in found;
+                        if (rel is null)
+                            rel = sess.getResolvedReference(pi, key); // none for a known object whose key was changed
+                        foreach (obj; item.list)
+                            sess.setReference(pi, obj, rel is null ? null : *rel);
+                    }
                 } else {
                     assert(false, "Delayed loader for non-join column is not yet implemented for OneToOne and ManyToOne");
                 }
@@ -2370,7 +2356,7 @@ class QueryImpl : Query
                 QueryImpl q = cast(QueryImpl)sess.createQuery(hql);
                 assert(q !is null);
                 q.timeout = timeout;
-                Object[] list = q.listObjects(null, loadMap);
+                Object[] list = q.readObjects(null, loadMap);
                 trace("delayedLoadRelations oneToMany/manyToMany: objects loaded " ~ to!string(list.length));
                 EntityCollections collections = new EntityCollections();
                 Variant[string] ownKeys; // by their text, as the foreign keys may have another type (#199)
@@ -2433,14 +2419,27 @@ class QueryImpl : Query
         }
     }
 
-    /// Return the query results as a List of entity objects
-    Object[] listObjects(Object placeFirstObjectHere) {
-        PropertyLoadMap loadMap = new PropertyLoadMap();
-        return listObjects(placeFirstObjectHere, loadMap);
+    /// Reads the rows of the query as objects. Their relations are added to `loadMap`, for `loadRelations`: the statement
+    /// is closed by then.
+    private Object[] readObjects(Object placeFirstObjectHere, PropertyLoadMap loadMap) {
+        trace("SQL: " ~ query.sql);
+        assert(query.select !is null && query.select.length > 0);
+        PreparedStatement stmt = prepare();
+        scope(exit) sess.closeStatement(stmt);
+        params.applyParams(stmt);
+        ResultSet rs = stmt.executeQuery();
+        scope(exit) rs.close();
+        Object[] res;
+        while (rs.next()) {
+            Object row = readRelations(res.length > 0 ? null : placeFirstObjectHere, rs, loadMap);
+            if (row !is null)
+                res ~= row;
+        }
+        return res;
     }
 
     /// Return the query results as a List of entity objects
-    Object[] listObjects(Object placeFirstObjectHere, PropertyLoadMap loadMap) {
+    Object[] listObjects(Object placeFirstObjectHere) {
         trace("Entering listObjects " ~ query.hql);
         auto ei = query.entity;
         enforceHelper!SessionException(ei !is null, "No entity expected in result of query " ~ getQueryString());
@@ -2451,30 +2450,9 @@ class QueryImpl : Query
         scope(exit) sess.endLoading();
         scope(failure) if (outermost) sess.forgetLoadedObjects(placeFirstObjectHere !is null);
 
-        Object[] res;
-
-        trace("SQL: " ~ query.sql);
-        PreparedStatement stmt = prepare();
-        scope(exit) sess.closeStatement(stmt);
-        params.applyParams(stmt);
-        ResultSet rs = stmt.executeQuery();
-        assert(query.select !is null && query.select.length > 0);
-        int startColumn = query.select[0].from.startColumn;
-        {
-            scope(exit) rs.close();
-            while(rs.next()) {
-                //trace("read relations...");
-                Object row = readRelations(res.length > 0 ? null : placeFirstObjectHere, rs, loadMap);
-                if (row !is null)
-                    res ~= row;
-            }
-        }
-        if (loadMap.length > 0) {
-            trace("relation properties scheduled for load: loadMap.length == " ~ to!string(loadMap.length));
-            delayedLoadRelations(loadMap);
-        }
-        if (outermost)
-            loadArrays();
+        PropertyLoadMap loadMap = new PropertyLoadMap();
+        Object[] res = readObjects(placeFirstObjectHere, loadMap);
+        loadRelations(loadMap, outermost);
         if (placeFirstObjectHere !is null && sess.isRefreshing(placeFirstObjectHere)) {
             if (res.length > 0 && res[0] is placeFirstObjectHere)
                 sess.moveRefreshedMember();
@@ -2483,8 +2461,7 @@ class QueryImpl : Query
             const entity = query.select[0].from.entity;
             entity.copyAllProperties(placeFirstObjectHere, res[0]);
             sess.copyKnownLinks(entity, placeFirstObjectHere, res[0]);
-            if (outermost)
-                loadArrays(); // copying loads lazy references: the arrays of these objects
+            loadRelations(loadMap, outermost); // copying loads lazy references: the arrays of these objects
         }
         trace("Exiting listObjects " ~ query.hql);
         return res.length > 0 ? res : null;
