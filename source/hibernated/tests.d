@@ -3290,6 +3290,38 @@ version (unittest) struct WrongNames {
         @ManyToMany("wrong_enrolment", "course_id", "student_id") WrongCourse[] courses;
     }
 
+    // Relations of a class to itself: the columns have the same name, or two relations the same table (#183)
+    @Entity static class WrongPeer {
+        @Id long id;
+        @ManyToMany("peers", "peer_fk", "Peer_FK") WrongPeer[] peers;
+    }
+
+    @Entity static class WrongNode {
+        @Id long id;
+        @ManyToMany WrongNode[] next;
+        @ManyToMany WrongNode[] linked;
+    }
+
+    // The other direction doesn't swap the columns
+    @Entity static class WrongTrader {
+        @Id long id;
+        @ManyToMany("trade", "customer_fk", "supplier_fk") WrongTrader[] suppliers;
+        @ManyToMany("trade", "customer_fk", "supplier_fk") WrongTrader[] customers;
+    }
+
+    // Only the first column has a name: the second one keeps the generated name of the class
+    @Entity static class PartPeer {
+        @Id long id;
+        @ManyToMany("part_peers", "owner_fk") PartPeer[] peers;
+    }
+
+    // The two directions spell a column differently, which is the same one for the database
+    @Entity static class SpelledTrader {
+        @Id long id;
+        @ManyToMany("trade", "Customer_fk", "supplier_fk") SpelledTrader[] suppliers;
+        @ManyToMany("trade", "supplier_fk", "customer_fk") SpelledTrader[] customers;
+    }
+
     // @OneToMany names a reference to another class, or a property that is no reference
     @Entity static class WrongStadium {
         @Id long id;
@@ -3332,6 +3364,15 @@ unittest {
     import std.exception : collectException;
     auto e = collectException!MappingException(new SchemaInfoImpl!(WrongNames.WrongCourse, WrongNames.WrongStudent));
     assert(e !is null && e.msg.canFind("wrong_enrolment"));
+    e = collectException!MappingException(new SchemaInfoImpl!(WrongNames.WrongPeer));
+    assert(e !is null && e.msg.canFind("peer_fk"));
+    e = collectException!MappingException(new SchemaInfoImpl!(WrongNames.WrongNode));
+    assert(e !is null && e.msg.canFind("wrong_node_wrong_nodes") && e.msg.canFind("WrongNode.linked"));
+    e = collectException!MappingException(new SchemaInfoImpl!(WrongNames.WrongTrader));
+    assert(e !is null && e.msg.canFind("WrongTrader.customers") && e.msg.canFind("swap the columns"));
+    new SchemaInfoImpl!(WrongNames.SpelledTrader);
+    EntityMetaData peers = new SchemaInfoImpl!(WrongNames.PartPeer);
+    assert(peers["PartPeer"]["peers"].joinTable.column1 == "owner_fk" && peers["PartPeer"]["peers"].joinTable.column2 == "part_peer_fk");
     e = collectException!MappingException(new SchemaInfoImpl!(WrongNames.WrongStadium, WrongNames.WrongClub, WrongNames.WrongMatch));
     assert(e !is null && e.msg.canFind("WrongMatch.home"));
     e = collectException!MappingException(new SchemaInfoImpl!(WrongNames.WrongStadium, WrongNames.WrongLeague, WrongNames.WrongMatch));

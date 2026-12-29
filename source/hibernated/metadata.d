@@ -279,7 +279,7 @@ public:
     package void updateJoinTable() {
         assert(relation == RelationType.ManyToMany);
         assert(_joinTable !is null);
-        _joinTable.setEntities(entity, referencedEntity);
+        _joinTable.setEntities(entity, referencedEntity, propertyName);
     }
 
     hash_t opHash() const {
@@ -444,7 +444,7 @@ class JoinTableInfo {
         this._column2 = column2;
     }
     /// set entities, and replace missing parameters with default generated values
-    package void setEntities(const EntityInfo thisEntity, const EntityInfo otherEntity) {
+    package void setEntities(const EntityInfo thisEntity, const EntityInfo otherEntity, string propertyName) {
         assert(thisEntity !is null);
         assert(otherEntity !is null);
         this._thisEntity = cast(EntityInfo)thisEntity;
@@ -456,7 +456,14 @@ class JoinTableInfo {
         _tableName = _tableName !is null ? _tableName : entity1 ~ "_" ~ entity2 ~ "s";
         // columns are entity name (CamelCase to camel_case
         _column1 = _column1 !is null ? _column1 : camelCaseToUnderscoreDelimited(thisEntity.name) ~ "_fk";
-        _column2 = _column2 !is null ? _column2 : camelCaseToUnderscoreDelimited(otherEntity.name) ~ "_fk";
+        if (_column2 is null) {
+            _column2 = camelCaseToUnderscoreDelimited(otherEntity.name) ~ "_fk";
+            if (thisEntity is otherEntity && icmp(_column1, _column2) == 0) // named after the property then (#183)
+                _column2 = camelCaseToUnderscoreDelimited(propertyName) ~ "_fk";
+        }
+        enforceHelper!MappingException(icmp(_column1, _column2) != 0, "@ManyToMany " ~ thisEntity.name ~ "." ~ propertyName
+            ~ ": both columns of table " ~ _tableName ~ " have the name " ~ _column1
+            ~ ". Give two different names: @ManyToMany(joinTableName, joinColumn1, joinColumn2)");
     }
     static string generateJoinTableCode(string table, string column1, string column2) {
         return "new JoinTableInfo(" ~ quoteString(table) ~ ", " ~ quoteString(column1) ~ ", " ~ quoteString(column2) ~ ")";
@@ -3926,6 +3933,17 @@ class SchemaInfoImpl(T...) : SchemaInfo {
     /// Checks that a column which both sides of a `@ManyToMany` name refers to the same table for both.
     private static void checkJoinTable(const PropertyInfo p, const JoinTableInfo other) {
         const t = p.joinTable;
+        if (t.thisEntity is t.otherEntity && other.thisEntity is t.thisEntity && other.otherEntity is t.thisEntity) {
+            // a second relation of a class to itself, unless it's the other direction of the same one (#183)
+            static bool same(string a, string b) { return icmp(a, b) == 0; } // for the database, too
+            enforceHelper!MappingException(!same(t.column1, other.column1) || !same(t.column2, other.column2),
+                "@ManyToMany " ~ p.entity.name ~ "." ~ p.propertyName ~ ": another property has the same columns of table "
+                ~ t.tableName ~ ". The first column refers to the object with the property: swap the columns for the other direction.");
+            enforceHelper!MappingException(same(t.column1, other.column2) && same(t.column2, other.column1),
+                "@ManyToMany " ~ p.entity.name ~ "." ~ p.propertyName ~ ": table " ~ t.tableName
+                ~ " already belongs to another relation, with the columns " ~ other.column1 ~ " and " ~ other.column2
+                ~ ". Give the names: @ManyToMany(joinTableName, joinColumn1, joinColumn2)");
+        }
         void check(string column, const EntityInfo entity, string otherColumn, const EntityInfo otherEntity) {
             enforceHelper!MappingException(column != otherColumn || entity.tableName == otherEntity.tableName,
                 "@ManyToMany " ~ p.entity.name ~ "." ~ p.propertyName ~ ": column " ~ column ~ " of table " ~ t.tableName
