@@ -126,6 +126,19 @@ class MySQLDialect : Dialect {
     ///The character specific to this dialect used to begin a quoted identifier.
     override char  openQuote() const { return '`'; }
 
+    /// `s` as an SQL string expression that means the same with and without the `sql_mode` `NO_BACKSLASH_ESCAPES`,
+    /// which the dialect can't know (#217): `'` is doubled, control characters are written as they are, and with a
+    /// backslash in `s` it is `REPLACE('C:\\temp', '\\', LEFT('\\', 1))`. `LEFT` gives one backslash in both modes, so
+    /// `REPLACE` does nothing where the server reads escapes, and otherwise halves the doubled backslashes. The
+    /// character set and collation stay those of a plain literal, and indexes are used as with one.
+    override string quoteSqlString(string s) {
+        import std.array : replace;
+        import std.string : indexOf;
+
+        immutable literal = "'" ~ s.replace("\\", "\\\\").replace("'", "''") ~ "'";
+        return s.indexOf('\\') < 0 ? literal : "REPLACE(" ~ literal ~ `, '\\', LEFT('\\', 1))`;
+    }
+
     /// Not for a key MySQL would refuse: with a BLOB or TEXT column, more than 16 columns, or longer than InnoDB's
     /// 3072 bytes, counting 4 bytes (utf8mb4) per character.
     override bool embeddedIdPrimaryKey(const PropertyInfo[] keyProperties) {
@@ -301,8 +314,8 @@ unittest {
 	Dialect dialect = new MySQLDialect();
 	assert(dialect.quoteSqlString("abc") == "'abc'");
 	assert(dialect.quoteSqlString("a'b'c") == "'a''b''c'"); // the SQL standard form since #95
-	assert(dialect.quoteSqlString("a\nc") == "'a\\nc'");
-	assert(dialect.quoteSqlString("a\\b\0c\"d\te\r\x07") == `'a\\b\0c"d\te\r` ~ "\x07'"); // #113
+	assert(dialect.quoteSqlString("a\nc\0\t") == "'a\nc\0\t'"); // the same in every sql_mode (#217)
+	assert(dialect.quoteSqlString(`a\b'c\`) == `REPLACE('a\\b''c\\', '\\', LEFT('\\', 1))`);
 	assert(dialect.quoteIfNeeded("blabla") == "blabla");
 	assert(dialect.quoteIfNeeded("true") == "`true`");
 	foreach (word; ["row", "rank", "groups", "Window", "offset"]) // #218
