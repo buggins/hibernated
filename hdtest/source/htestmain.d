@@ -22,6 +22,7 @@ import relationcycletest : RelationCycleTest;
 import cancelquerytest : CancelQueryTest;
 import tableexiststest : TableExistsTest;
 import uniquekeytest : UniqueKeyTest;
+import enumtest : EnumTest;
 
 void enableTraceLogging() {
     static if (__traits(compiles, (){ import std.logger; })) {
@@ -107,6 +108,11 @@ int main(string[] args) {
   UniqueKeyTest test12 = new UniqueKeyTest();
   test12.setConnectionParams(par);
   runTests(test12);
+
+  // Enum properties (#24)
+  EnumTest test13 = new EnumTest();
+  test13.setConnectionParams(par);
+  runTests(test13);
 
   // TODO: Some tests that run after this have errors, find out why.
   TransactionTest test5 = new TransactionTest();

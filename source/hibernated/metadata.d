@@ -611,7 +611,7 @@ unittest {
 
 /// returns true if class member has at least one known property level annotation (@Column, @Id, @Generated)
 template hasHibernatedPropertyAnnotation(T, string m) {
-    enum bool hasHibernatedPropertyAnnotation = hasOneOfMemberAnnotations!(T, m, Id, Column, OneToOne, ManyToOne, ManyToMany, OneToMany, Generated, Generator);
+    enum bool hasHibernatedPropertyAnnotation = hasOneOfMemberAnnotations!(T, m, Id, Column, Enumerated, OneToOne, ManyToOne, ManyToMany, OneToMany, Generated, Generator);
 }
 
 bool hasHibernatedClassOrPropertyAnnotation(T)() {
@@ -1591,10 +1591,123 @@ enum PropertyMemberType : int {
     UBYTE_ARRAY_TYPE, // ubyte[]
 }
 
+/// Internal: the enum `E` if `P` is `E` or `Nullable!E`, else `void`.
+template EnumOfType(P) {
+    static if (is(P == Nullable!V, V))
+        alias Value = Unqual!V;
+    else
+        alias Value = Unqual!P;
+    static if (is(Value == enum))
+        alias EnumOfType = Value;
+    else
+        alias EnumOfType = void;
+}
+
+/// The enum of a property that is mapped with `@Enumerated` or `@Column` (#24), else `void`.
+private template MappedEnum(T, string m) {
+    alias ti = typeof(__traits(getMember, T, m));
+    static if (!hasOneOfMemberAnnotations!(T, m, Enumerated, Column))
+        alias MappedEnum = void;
+    else static if (is(ti == function))
+        alias MappedEnum = EnumOfType!(ReturnType!ti);
+    else
+        alias MappedEnum = EnumOfType!ti;
+}
+
+private enum bool isEnumMember(T, string m) = !is(MappedEnum!(T, m) == void);
+
+/// Whether an enum property is stored by name.
+private bool isEnumByName(T, string m)() {
+    bool byName = false;
+    static if (is(typeof(__traits(getMember, T, m)) == function)) {
+        foreach (overload; MemberFunctionsTuple!(T, m))
+            static if (isGetterFunction!(overload, m))
+                foreach (a; __traits(getAttributes, overload))
+                    static if (is(typeof(a) == Enumerated))
+                        byName = a.type == EnumType.STRING;
+    } else {
+        foreach (a; __traits(getAttributes, __traits(getMember, T, m)))
+            static if (is(typeof(a) == Enumerated))
+                byName = a.type == EnumType.STRING;
+    }
+    return byName;
+}
+
+/// Internal: used by the generated code. The value of an enum property's column.
+auto enumToColumn(bool byName, P)(P property) {
+    alias E = EnumOfType!P;
+    static if (is(Unqual!P == E))
+        const E value = property;
+    else
+        const E value = property.get;
+    static if (byName) {
+        immutable string name = enumMemberName(value);
+        enforceHelper!HibernatedException(name !is null, "Can't save a value of the enum " ~ E.stringof
+            ~ " that is none of its members by name");
+        return name;
+    } else {
+        return cast(OriginalType!E) value;
+    }
+}
+
+/// Internal: the name of an enum member, the first one if several have this value, or null if none has.
+string enumMemberName(E)(const E value) if (is(E == enum)) {
+    static foreach (name; __traits(allMembers, E))
+        if (value == __traits(getMember, E, name))
+            return name;
+    return null;
+}
+
+private P enumProperty(P)(EnumOfType!P value) {
+    static if (is(P == Nullable!V, V))
+        return P(value);
+    else
+        return value;
+}
+
+/// Internal: used by the generated code. The value for an enum property of type `P` from its column.
+P enumFromColumn(P, bool byName, V)(V value) {
+    alias E = EnumOfType!P;
+    static if (byName) {
+        static foreach (name; __traits(allMembers, E))
+            if (value == name)
+                return enumProperty!P(__traits(getMember, E, name));
+        throw new HibernatedException("The enum " ~ E.stringof ~ " has no member '" ~ value ~ "'");
+    } else {
+        return enumProperty!P(cast(E) value);
+    }
+}
+
+/// Internal: the same for a value from a query or a `@Generator`, which may be the enum's own.
+P enumFromVariant(P, bool byName)(Variant value) {
+    alias E = EnumOfType!P;
+    if (auto member = value.peek!E)
+        return enumProperty!P(*member);
+    static if (byName)
+        return enumFromColumn!(P, true)(value.get!string);
+    else
+        return enumFromColumn!(P, false)(variantToInteger!(OriginalType!E)(value));
+}
+
+unittest {
+    enum Level : ubyte { low = 1, high = 200, top = 200 }
+    assert(enumToColumn!false(Level.high) == 200 && enumToColumn!true(Nullable!Level(Level.high)) == "high");
+    static assert(is(typeof(enumToColumn!false(Level.high)) == ubyte));
+    assertThrown!HibernatedException(enumToColumn!true(cast(Level) 5));
+    assert(enumFromColumn!(Level, true)("top") == Level.high);
+    assert(enumFromColumn!(Nullable!Level, false)(cast(ubyte) 1).get == Level.low);
+    assertThrown!HibernatedException(enumFromColumn!(Level, true)("Low"));
+    assert(enumFromVariant!(Level, false)(Variant(200L)) == Level.high);
+    assert(enumFromVariant!(Level, true)(Variant(Level.low)) == Level.low);
+    assertThrown!ConvOverflowException(enumFromVariant!(Level, false)(Variant(256)));
+}
+
 template isSupportedSimpleType(T, string m) {
     alias ti = typeof(__traits(getMember, T, m));
 
-    static if (is(ti == function)) {
+    static if (isEnumMember!(T, m)) {
+        enum bool isSupportedSimpleType = true;
+    } else static if (is(ti == function)) {
         static if (is(ReturnType!(ti) == bool)) {
             enum bool isSupportedSimpleType = true;
         } else static if (is(ReturnType!(ti) == byte)) {
@@ -1727,10 +1840,48 @@ template isSupportedSimpleType(T, string m) {
     }
 }
 
+/// The type of the column of an enum property.
+private PropertyMemberType getEnumColumnType(T, string m)() {
+    alias Base = OriginalType!(MappedEnum!(T, m));
+    static if (isEnumByName!(T, m)) {
+        return PropertyMemberType.STRING_TYPE;
+    } else {
+        static assert(isIntegral!Base, T.stringof ~ "." ~ m ~ ": the enum " ~ MappedEnum!(T, m).stringof
+            ~ " has no integer base type and can only be stored by name, with @Enumerated(EnumType.STRING)");
+        static if (is(Base == byte))
+            return PropertyMemberType.BYTE_TYPE;
+        else static if (is(Base == short))
+            return PropertyMemberType.SHORT_TYPE;
+        else static if (is(Base == int))
+            return PropertyMemberType.INT_TYPE;
+        else static if (is(Base == long))
+            return PropertyMemberType.LONG_TYPE;
+        else static if (is(Base == ubyte))
+            return PropertyMemberType.UBYTE_TYPE;
+        else static if (is(Base == ushort))
+            return PropertyMemberType.USHORT_TYPE;
+        else static if (is(Base == uint))
+            return PropertyMemberType.UINT_TYPE;
+        else
+            return PropertyMemberType.ULONG_TYPE;
+    }
+}
+
+/// Whether an enum property is a `Nullable`.
+private bool isNullableEnum(T, string m)() {
+    alias ti = typeof(__traits(getMember, T, m));
+    static if (is(ti == function))
+        return !is(Unqual!(ReturnType!ti) == MappedEnum!(T, m));
+    else
+        return !is(Unqual!ti == MappedEnum!(T, m));
+}
+
 PropertyMemberType getPropertyMemberType(T, string m)() {
     alias ti = typeof(__traits(getMember, T, m));
 
-    static if (is(ti == function)) {
+    static if (isEnumMember!(T, m)) {
+        return getEnumColumnType!(T, m)();
+    } else static if (is(ti == function)) {
 		static if (is(ReturnType!(ti) == bool)) {
 			return PropertyMemberType.BOOL_TYPE;
 		} else static if (is(ReturnType!(ti) == byte)) {
@@ -1905,7 +2056,10 @@ static immutable bool[] ColumnTypeCanHoldNulls =
      ];
 
 bool isColumnTypeNullableByDefault(T, string m)() {
-    return ColumnTypeCanHoldNulls[getPropertyMemberType!(T,m)];
+    static if (isEnumMember!(T, m))
+        return isNullableEnum!(T, m);
+    else
+        return ColumnTypeCanHoldNulls[getPropertyMemberType!(T,m)];
 }
 
 /// Code snippets that determines if an @Id property has been set or not, indexed by PropertyMemberType.
@@ -1946,6 +2100,14 @@ static immutable string[] ColumnTypeIsSetCode =
      ];
 
 string getColumnTypeIsSetCode(T, string m)() {
+  static if (isEnumMember!(T, m)) {
+    static if (isNullableEnum!(T, m))
+        return "(!" ~ getPropertyReadCode!(T,m)() ~ ".isNull)";
+    else static if (hasMemberAnnotation!(T, m, Generator)) // the default keeps no @Generator from running, like 0
+        return format("(%1$s != typeof(%1$s).init)", getPropertyReadCode!(T,m)());
+    else
+        return "(true)";
+  } else {
     enum memberType = getPropertyMemberType!(T,m)();
     // NaN, the default of a new object's float or double, isn't a value that keeps a @Generator from running (#170).
     // Only with a @Generator: update leaves out unset @Generated columns, and there NaN is a value.
@@ -1954,6 +2116,7 @@ string getColumnTypeIsSetCode(T, string m)() {
         return format("(%1$s < 0 || %1$s > 0)", getPropertyReadCode!(T,m)());
     else
         return substituteParam(ColumnTypeIsSetCode[memberType], getPropertyReadCode!(T,m)());
+  }
 }
 
 static immutable string[] ColumnTypeIsNullCode =
@@ -1992,7 +2155,10 @@ static immutable string[] ColumnTypeIsNullCode =
      ];
 
 string getColumnTypeIsNullCode(T, string m)() {
-    return substituteParam(ColumnTypeIsNullCode[getPropertyMemberType!(T,m)()], getPropertyReadCode!(T,m)());
+    static if (isEnumMember!(T, m))
+        return isNullableEnum!(T, m) ? "(" ~ getPropertyReadCode!(T,m)() ~ ".isNull)" : "(false)";
+    else
+        return substituteParam(ColumnTypeIsNullCode[getPropertyMemberType!(T,m)()], getPropertyReadCode!(T,m)());
 }
 
 static immutable string[] ColumnTypeSetNullCode =
@@ -2068,9 +2234,26 @@ static immutable string[] ColumnTypePropertyToVariant =
      "Variant(%s)", //UBYTE_ARRAY_TYPE, // ubyte[]
      ];
 
+private string getColumnTypeSetNullCode(T, string m)() {
+    static if (isEnumMember!(T, m))
+        return "typeof(" ~ getPropertyReadCode!(T,m)() ~ ") nv; "; // the first member, or an empty Nullable
+    else
+        return ColumnTypeSetNullCode[getPropertyMemberType!(T,m)()];
+}
+
+/// The template arguments of enumFromColumn and enumFromVariant for an enum property.
+private string getEnumArguments(T, string m)() {
+    return "!(typeof(" ~ getPropertyReadCode!(T,m)() ~ "), " ~ quoteBool(isEnumByName!(T, m)) ~ ")";
+}
+
+/// The value of an enum property's column.
+private string getEnumToColumnCode(T, string m)() {
+    return "hibernated.metadata.enumToColumn!(" ~ quoteBool(isEnumByName!(T, m)) ~ ")(" ~ getPropertyReadCode!(T,m)() ~ ")";
+}
+
 string getPropertyWriteCode(T, string m)() {
     immutable PropertyMemberKind kind = getPropertyMemberKind!(T, m)();
-    immutable string nullValueCode = ColumnTypeSetNullCode[getPropertyMemberType!(T,m)()];
+    immutable string nullValueCode = getColumnTypeSetNullCode!(T, m)();
     immutable string datasetReader = "(!r.isNull(index) ? " ~ getColumnTypeDatasetReadCode!(T, m)() ~ " : nv)";
 
     final switch (kind) {
@@ -2105,9 +2288,12 @@ string getPropertyCopyCode(T, string m)() {
 }
 
 string getPropertyVariantWriteCode(T, string m)() {
-    immutable memberType = getPropertyMemberType!(T,m)();
-    immutable string nullValueCode = ColumnTypeSetNullCode[memberType];
-    immutable string variantReadCode = ColumnTypeVariantReadCode[memberType];
+    immutable string nullValueCode = getColumnTypeSetNullCode!(T, m)();
+    static if (isEnumMember!(T, m))
+        immutable string variantReadCode = "(hibernated.metadata.isNullVariant(value) ? nv : hibernated.metadata.enumFromVariant"
+            ~ getEnumArguments!(T, m)() ~ "(value))";
+    else
+        immutable string variantReadCode = ColumnTypeVariantReadCode[getPropertyMemberType!(T,m)()];
 
     static if (getPropertyMemberKind!(T, m)() == PropertyMemberKind.GETTER_MEMBER) {
         return nullValueCode ~ "entity." ~ getterNameToSetterName(m) ~ "(" ~ variantReadCode ~ ");";
@@ -2117,9 +2303,13 @@ string getPropertyVariantWriteCode(T, string m)() {
 }
 
 string getPropertyVariantReadCode(T, string m)() {
+  static if (isEnumMember!(T, m)) {
+    return "(" ~ getColumnTypeIsNullCode!(T, m)() ~ " ? Variant(null) : Variant(" ~ getEnumToColumnCode!(T, m)() ~ "))";
+  } else {
     immutable memberType = getPropertyMemberType!(T,m)();
     immutable string propertyReadCode = getPropertyReadCode!(T,m)();
     return substituteParamTwice(ColumnTypePropertyToVariant[memberType], propertyReadCode);
+  }
 }
 
 
@@ -2160,7 +2350,15 @@ static immutable string[] ColumnTypeConstructorCode =
 
 string getColumnTypeName(T, string m, int length)() {
     immutable PropertyMemberType mt = getPropertyMemberType!(T,m);
-    static if (mt == PropertyMemberType.STRING_TYPE || mt == PropertyMemberType.NULLABLE_STRING_TYPE) {
+    static if (isEnumMember!(T, m)) {
+        // T.init instead of an object: this code isn't in a function that has one
+        immutable string enumType = "typeid(hibernated.metadata.EnumOfType!(typeof("
+            ~ getPropertyReadCode!(T,m)().replace("entity.", fullyQualifiedName!T ~ ".init.") ~ "))), ";
+        static if (isEnumByName!(T, m))
+            return "new EnumNameType(" ~ enumType ~ to!string(length) ~ ")";
+        else
+            return ColumnTypeConstructorCode[mt].replace("new NumberType(", "new EnumValueType(" ~ enumType);
+    } else static if (mt == PropertyMemberType.STRING_TYPE || mt == PropertyMemberType.NULLABLE_STRING_TYPE) {
         return "new StringType(" ~ to!string(length) ~ ")";
     } else {
         return ColumnTypeConstructorCode[mt];
@@ -2203,7 +2401,11 @@ static immutable string[] ColumnTypeDatasetReaderCode =
      ];
 
 string getColumnTypeDatasetReadCode(T, string m)() {
-    return ColumnTypeDatasetReaderCode[getPropertyMemberType!(T,m)()];
+    immutable string code = ColumnTypeDatasetReaderCode[getPropertyMemberType!(T,m)()];
+    static if (isEnumMember!(T, m))
+        return "hibernated.metadata.enumFromColumn" ~ getEnumArguments!(T, m)() ~ "(" ~ code ~ ")";
+    else
+        return code;
 }
 
 /// Internal: used by the generated property setters. The value of `value` as a `T`, or `nv` if `value` is null
@@ -2452,7 +2654,10 @@ string getColumnTypeDatasetWriteCode(T, string m)() {
     alias ti = typeof(__traits(getMember, T, m));
 
     immutable string isNullCode = getColumnTypeIsNullCode!(T,m)();
-    immutable string readCode = getPropertyReadCode!(T,m)();
+    static if (isEnumMember!(T, m))
+        immutable string readCode = getEnumToColumnCode!(T, m)();
+    else
+        immutable string readCode = getPropertyReadCode!(T,m)();
     immutable string setDataCode = DatasetWriteCode[getPropertyMemberType!(T,m)()];
     return "if (" ~ isNullCode ~ ") r.setNull(index); else " ~ substituteParam(setDataCode, readCode);
 }
@@ -3228,6 +3433,8 @@ string getSimplePropertyDef(T, immutable string m)() {
     // A key found by its name is generated by the database, unless its values come from a `@Generator` (#104).
     immutable bool isGenerated = hasMemberAnnotation!(T, m, Generated) || (!hasKeyAnnotation && isId && generatorCode == null);
     immutable string columnName = getColumnName!(T, m);
+    static assert(!isEnumMember!(T, m) || !(isId || isGenerated),
+        T.stringof ~ "." ~ m ~ ": an enum property can't be the @Id of an entity, or @Generated");
     static assert(!isGenerated || generatorCode == null, T.stringof ~ "." ~ m ~ ": You cannot mix @Generated and @Generator for the same property");
     immutable length = getColumnLength!(T, m)();
     immutable bool hasNull = hasMemberAnnotation!(T,m,Null);
@@ -3400,6 +3607,8 @@ string getEntityDef(T)() {
                 // a member of another type (a struct, ...) isn't mapped: it mustn't claim to be embedded (#160)
                 static assert(typeSupported || !isMainProp || !hasOneOfMemberAnnotations!(T, m, Embedded, EmbeddedId),
                         T.stringof ~ "." ~ m ~ ": @Embedded or @EmbeddedId property can be only class with @Embeddable annotation");
+                static assert(!isMainProp || !hasMemberAnnotation!(T, m, Enumerated) || isEnumMember!(T, m),
+                        T.stringof ~ "." ~ m ~ ": @Enumerated property must be an enum or a Nullable enum");
                 static if (typeSupported && isMainProp) {
 
                     immutable string propertyDef = getPropertyDef!(T, m)();

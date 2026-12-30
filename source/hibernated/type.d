@@ -274,6 +274,28 @@ public:
     override immutable string getName() { return "Integer"; }
 }
 
+/// The column type of an enum property stored by value (`EnumType.ORDINAL`).
+class EnumValueType : NumberType {
+    private TypeInfo _enumType;
+    this(TypeInfo enumType, int len, bool unsigned, SqlType type) {
+        super(len, unsigned, type);
+        _enumType = enumType;
+    }
+    /// The enum.
+    @property TypeInfo enumType() { return _enumType; }
+}
+
+/// The column type of an enum property stored by name (`EnumType.STRING`).
+class EnumNameType : StringType {
+    private TypeInfo _enumType;
+    this(TypeInfo enumType, int len) {
+        super(len);
+        _enumType = enumType;
+    }
+    /// The enum.
+    @property TypeInfo enumType() { return _enumType; }
+}
+
 class DateTimeType : Type {
 public:
     override immutable string getName() { return "DateTime"; }

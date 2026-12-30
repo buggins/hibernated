@@ -81,6 +81,28 @@ When a query returns an object that the session already knows, it's the same obj
 
 `refresh` reads an object with its relations again and discards the changes that aren't saved.
 
+## Enums:
+
+An enum property is mapped when it has `@Enumerated` or `@Column`:
+
+```D
+enum Status { draft, published }
+
+class Article {
+    long id;
+    @Enumerated Status status;                              // the value: 0, 1
+    @Enumerated(EnumType.STRING) Status previous;           // the name: "draft", "published"
+    @Enumerated(EnumType.STRING) Nullable!Status next;      // NULL when empty
+}
+
+sess.createQuery("FROM Article WHERE previous = :s").setParameter("s", Status.draft);
+```
+
+ - By value (`EnumType.ORDINAL`, the default) needs an integer enum. Give the members explicit values, or add new ones
+   only at the end, because the stored numbers stay as they are.
+ - By name works for every enum. Renaming a member needs an update of the stored names: loading a name that the enum
+   doesn't have throws a `HibernatedException`.
+
 ## Sample code:
 
 ```D
