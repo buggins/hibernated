@@ -178,6 +178,42 @@ struct Column {
     //  this(int length) { this.length = length; }
 }
 
+/// What the column of an enum property holds: see `Enumerated`.
+enum EnumType {
+    /// The value of the member, in a column of the enum's base type: `enum Status { active = 1 }` is stored as 1.
+    ORDINAL,
+    /// The name of the member: `active`.
+    STRING,
+}
+
+/**
+ * Maps an enum property, or a `Nullable` of an enum:
+ * - @Enumerated or @Enumerated() - the same as @Enumerated(EnumType.ORDINAL)
+ * - @Enumerated(EnumType.ORDINAL) - stores the member's value. The enum needs an integer base type, such as the default
+ *   `int`. Inserting a member before others changes their values, unless the enum gives them explicitly. A value from the
+ *   database is not checked against the members, so that combined flags work.
+ * - @Enumerated(EnumType.STRING) - stores the member's name, for an enum of any base type. The column has the length of
+ *   @Column, 255 by default. Saving a value without a name, and loading an unknown name, throw a `HibernatedException`.
+ *
+ * An enum property with @Column alone is mapped as `ORDINAL`; without either annotation it isn't mapped. The key (@Id) of an
+ * entity can't be an enum.
+ *
+ * In HQL, set a parameter to the enum value, not to a `Variant` of it: it is compared as the property is stored. A
+ * literal has to be the stored number or name.
+ */
+struct Enumerated {
+    immutable EnumType type = EnumType.ORDINAL;
+}
+
+///
+unittest {
+    enum Status { draft, published }
+    class Article {
+        @Id long id;
+        @Enumerated(EnumType.STRING) Status status;
+    }
+}
+
 /**
  * @Id or @Id() - mark simple property as primary key of entity.
  * On a field of an @Embeddable class it has no effect: the key is the entity's @EmbeddedId property.

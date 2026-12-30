@@ -370,6 +370,11 @@ abstract class Query
     Query setParameter(T)(string name, T val) {
         static if (is(T == Variant)) {
             return setParameterVariant(name, val);
+        } else static if (is(T == enum)) {
+            // compared as the property is stored: see @Enumerated
+            return setParameterVariant(name, Variant(new EnumParameter(val)));
+        } else static if (!is(EnumOfType!T == void)) { // Nullable!E
+            return setParameterVariant(name, val.isNull ? Variant(null) : Variant(new EnumParameter(val.get)));
         } else {
             return setParameterVariant(name, Variant(val));
         }

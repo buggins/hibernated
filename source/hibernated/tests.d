@@ -4386,3 +4386,45 @@ unittest {
         db.updateDBSchema(conn, true, false);
     }
 }
+
+version (unittest) {
+    enum EnumState { off, on = 3 }
+    enum EnumText : string { a = "x" }
+    @Entity static class EnumEntity {
+        @Id long id;
+        @Column EnumState plain;
+        @Enumerated EnumState ordinal;
+        @Enumerated(EnumType.STRING) @Column("named", 20) EnumState named;
+        @Enumerated(EnumType.STRING) Nullable!EnumText text;
+        EnumState skipped;
+    }
+    // refused when compiling; @Transient keeps them out of the schema of this whole module
+    @Transient static class WrongEnums {
+        int number;
+        @Id @Column EnumState key;
+        @Column EnumText byValue;
+        @Generated @Column EnumState generated;
+    }
+    @Transient static class EnumeratedInt {
+        @Id long id;
+        @Enumerated int number;
+    }
+}
+
+// Which enum properties are mapped, and to which columns (#24)
+unittest {
+    import std.algorithm : canFind;
+
+    EntityMetaData schema = new SchemaInfoImpl!(EnumEntity);
+    const entity = schema.findEntity("EnumEntity");
+    assert(entity.getPropertyCount == 5);
+    immutable sql = new DBInfo(new MySQLDialect(), schema).getCreateTableSQL()[0];
+    assert(sql.canFind("plain INT NOT NULL") && sql.canFind("ordinal INT NOT NULL"), sql);
+    assert(sql.canFind("named VARCHAR(20) NOT NULL") && sql.canFind("text VARCHAR(255) NULL"), sql);
+    static assert(__traits(compiles, getPropertyDef!(EnumEntity, "plain")()));
+    static assert(!__traits(compiles, getPropertyDef!(WrongEnums, "key")()));
+    static assert(!__traits(compiles, getPropertyDef!(WrongEnums, "byValue")()));
+    static assert(!__traits(compiles, getPropertyDef!(WrongEnums, "generated")()));
+    static assert(__traits(compiles, getEntityDef!EnumEntity()));
+    static assert(!__traits(compiles, getEntityDef!EnumeratedInt()));
+}

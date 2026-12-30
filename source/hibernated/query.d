@@ -21,6 +21,7 @@ private import std.algorithm;
 private import std.exception;
 private import std.array;
 private import std.string;
+private import std.traits : isIntegral, OriginalType, Unqual;
 private import std.conv;
 //private import std.stdio : writeln;
 private import std.variant;
@@ -1023,8 +1024,40 @@ class QueryParser {
         }
 	}
 
+    // The enum property among the operands of a comparison, null if there is none.
+    private static PropertyInfo comparedEnum(Token t) {
+        switch (t.operator) {
+            case OperatorType.LIKE:
+            case OperatorType.EQ:
+            case OperatorType.NE:
+            case OperatorType.LT:
+            case OperatorType.GT:
+            case OperatorType.LE:
+            case OperatorType.GE:
+            case OperatorType.BETWEEN:
+            case OperatorType.IN:
+                break;
+            default:
+                return null;
+        }
+        PropertyInfo find(Token[] operands) {
+            foreach (operand; operands) {
+                while (operand.type == TokenType.Expression && operand.children.length == 1)
+                    operand = operand.children[0]; // in brackets
+                if (operand.type == TokenType.Field && isEnumColumn(operand.field))
+                    return operand.field;
+                if (operand.type == TokenType.CommaDelimitedList) // of IN
+                    if (auto listed = find(operand.children))
+                        return listed;
+            }
+            return null;
+        }
+        return find(t.children);
+    }
+
     // Converts a token into SQL and appends it to a WHERE section of a query.
-	void addWhereCondition(Token t, int basePrecedency, Dialect dialect, ParsedQuery res) {
+	// `compared` is the enum property that the token's value is compared with, if any (#24).
+	void addWhereCondition(Token t, int basePrecedency, Dialect dialect, ParsedQuery res, PropertyInfo compared = null) {
 		if (t.type == TokenType.Expression) {
 			// Folding leaves a single expression; anything else isn't one condition. The rest used to be dropped (#181).
 			enforceHelper!QuerySyntaxException(t.children.length > 0, "Empty expression in WHERE condition" ~ errorContext(t));
@@ -1032,7 +1065,7 @@ class QueryParser {
 				Token rest = t.children[0].isExpression() ? t.children[1] : t.children[0];
 				enforceHelper!QuerySyntaxException(false, "Syntax error in WHERE condition - operator expected or unexpected token" ~ errorContext(rest));
 			}
-			addWhereCondition(t.children[0], basePrecedency, dialect, res);
+			addWhereCondition(t.children[0], basePrecedency, dialect, res, compared);
 		} else if (t.type == TokenType.Field) {
 			string tableName = t.from.sqlAlias;
 			string fieldName = t.columnPrefix ~ t.field.columnName;
@@ -1047,7 +1080,7 @@ class QueryParser {
 		} else if (t.type == TokenType.Parameter) {
 			res.appendSpace();
 			res.appendSQL("?");
-			res.addParam(t.text);
+			res.addParam(t.text, compared);
         } else if (t.type == TokenType.CommaDelimitedList) {
             bool first = true;
             for (int i=0; i<t.children.length; i++) {
@@ -1055,11 +1088,12 @@ class QueryParser {
                     res.appendSQL(", ");
                 else
                     first = false;
-                addWhereCondition(t.children[i], 0, dialect, res);
+                addWhereCondition(t.children[i], 0, dialect, res, compared);
             }
         } else if (t.type == TokenType.OpExpr) {
 			int currentPrecedency = operatorPrecedency(t.operator);
 			bool needBraces = currentPrecedency < basePrecedency;
+			PropertyInfo operand = comparedEnum(t);
 			if (needBraces)
 				res.appendSQL("(");
 			switch(t.operator) {
@@ -1081,11 +1115,11 @@ class QueryParser {
 					// binary op
 					if (!needBraces)
 						res.appendSpace();
-					addWhereCondition(t.children[0], currentPrecedency, dialect, res);
+					addWhereCondition(t.children[0], currentPrecedency, dialect, res, operand);
 					res.appendSpace();
 					res.appendSQL(t.text);
 					res.appendSpace();
-					addWhereCondition(t.children[1], currentPrecedency, dialect, res);
+					addWhereCondition(t.children[1], currentPrecedency, dialect, res, operand);
 					break;
 				case OperatorType.UNARY_PLUS:
 				case OperatorType.UNARY_MINUS:
@@ -1095,11 +1129,11 @@ class QueryParser {
 						res.appendSpace();
 					res.appendSQL(t.text);
 					res.appendSpace();
-					addWhereCondition(t.children[0], currentPrecedency, dialect, res);
+					addWhereCondition(t.children[0], currentPrecedency, dialect, res, operand);
 					break;
 				case OperatorType.IS_NULL:
 				case OperatorType.IS_NOT_NULL:
-					addWhereCondition(t.children[0], currentPrecedency, dialect, res);
+					addWhereCondition(t.children[0], currentPrecedency, dialect, res, operand);
 					res.appendSpace();
 					res.appendSQL(t.text);
 					res.appendSpace();
@@ -1107,18 +1141,18 @@ class QueryParser {
 				case OperatorType.BETWEEN:
 					if (!needBraces)
 						res.appendSpace();
-					addWhereCondition(t.children[0], currentPrecedency, dialect, res);
+					addWhereCondition(t.children[0], currentPrecedency, dialect, res, operand);
 					res.appendSQL(" BETWEEN ");
-					addWhereCondition(t.children[1], currentPrecedency, dialect, res);
+					addWhereCondition(t.children[1], currentPrecedency, dialect, res, operand);
 					res.appendSQL(" AND ");
-					addWhereCondition(t.children[2], currentPrecedency, dialect, res);
+					addWhereCondition(t.children[2], currentPrecedency, dialect, res, operand);
 					break;
                 case OperatorType.IN:
                     if (!needBraces)
                         res.appendSpace();
-                    addWhereCondition(t.children[0], currentPrecedency, dialect, res);
+                    addWhereCondition(t.children[0], currentPrecedency, dialect, res, operand);
                     res.appendSQL(" IN (");
-                    addWhereCondition(t.children[1], currentPrecedency, dialect, res);
+                    addWhereCondition(t.children[1], currentPrecedency, dialect, res, operand);
                     res.appendSQL(")");
                     break;
 				case OperatorType.IS:
@@ -1659,11 +1693,44 @@ unittest {
 		assertThrown!QuerySyntaxException(tokenize("FROM User WHERE x = " ~ bad), bad);
 }
 
+private bool isEnumColumn(const PropertyInfo property) {
+	return cast(const EnumValueType) property.columnType !is null || cast(const EnumNameType) property.columnType !is null;
+}
+
+/// Internal: an enum value given for a query parameter. How it is stored depends on the property it's compared with.
+final class EnumParameter {
+	private Variant value;
+	private Variant number; // empty if the base type is no integer
+	private string name; // null if no member has this value
+	private TypeInfo enumType;
+	this(E)(E value) if (is(E == enum)) {
+		this.value = value;
+		static if (isIntegral!(OriginalType!E))
+			number = cast(Unqual!(OriginalType!E)) value;
+		name = enumMemberName!(Unqual!E)(value);
+		enumType = typeid(Unqual!E);
+	}
+	/// The value to compare with `property`'s column. Without an enum property it is the value itself.
+	private Variant columnValue(string parameter, PropertyInfo property) {
+		if (property is null)
+			return value;
+		auto byName = cast(EnumNameType) property.columnType;
+		TypeInfo expected = byName !is null ? byName.enumType : (cast(EnumValueType) property.columnType).enumType;
+		enforceHelper!QueryParameterException(enumType == expected, "Parameter " ~ parameter ~ ": " ~ enumType.toString
+			~ " given for the property " ~ property.propertyName ~ ", which is a " ~ expected.toString);
+		enforceHelper!QueryParameterException(byName is null || name !is null, "Parameter " ~ parameter
+			~ ": the value is none of the members of " ~ enumType.toString ~ ", which " ~ property.propertyName ~ " stores by name");
+		return byName !is null ? Variant(name) : number;
+	}
+}
+
 class ParameterValues {
 	Variant[string] values;
 	int[][string]params;
 	int[string]unboundParams;
-	this(int[][string]params) {
+	private PropertyInfo[int] enumProperties; // by index, for the parameters compared with one
+	this(int[][string]params, PropertyInfo[int] enumProperties = null) {
+		this.enumProperties = enumProperties;
 		this.params = params;
 		foreach(key, value; params) {
 			unboundParams[key] = 1;
@@ -1688,8 +1755,9 @@ class ParameterValues {
 	void applyParams(DataSetWriter ds) {
 		foreach(key, indexes; params) {
 			Variant value = values[key];
+			EnumParameter* enumValue = value.peek!EnumParameter;
 			foreach(i; indexes)
-				ds.setVariant(i, value);
+				ds.setVariant(i, enumValue is null ? value : (*enumValue).columnValue(key, enumProperties.get(i, null)));
 		}
 	}
 }
@@ -1698,6 +1766,7 @@ class ParsedQuery {
 	private string _hql;
 	private string _sql;
 	private int[][string]params; // contains 1-based indexes of ? ? ? placeholders in SQL for param by name
+	private PropertyInfo[int] enumProperties; // for the params (by index) that are compared with an enum property
 	private int paramIndex = 1;
     private FromClause _from;
     private SelectClauseItem[] _select;
@@ -1722,7 +1791,9 @@ class ParsedQuery {
         _select = items; 
     }
     void setColCount(int cnt) { _colCount = cnt; }
-	void addParam(string paramName) {
+	void addParam(string paramName, PropertyInfo enumProperty = null) {
+		if (enumProperty !is null)
+			enumProperties[paramIndex] = enumProperty;
 		if ((paramName in params) is null) {
 			params[paramName] = [paramIndex++];
 		} else {
@@ -1744,7 +1815,7 @@ class ParsedQuery {
 			_sql ~= ' ';
 	}
 	ParameterValues createParams() {
-		return new ParameterValues(params);
+		return new ParameterValues(params, enumProperties);
 	}
 }
 
