@@ -1340,8 +1340,8 @@ unittest {
 //        foreach(t; createIndexes)
 //            writeln(t);
         // updateDBSchema creates the indexes of @UniqueKey, and only for new tables (#37)
-        assert(db.getCreateUniqueIndexSQL() == ["CREATE UNIQUE INDEX t1_name_index ON t1(name)"]);
-        assert(db.getCreateUniqueIndexSQL(["t1"]).length == 0 && db.getCreateUniqueIndexSQL(["users"]).length == 1);
+        assert(db.getCreateColumnIndexSQL() == ["CREATE UNIQUE INDEX t1_name_index ON t1(name)"]);
+        assert(db.getCreateColumnIndexSQL(["t1"]).length == 0 && db.getCreateColumnIndexSQL(["users"]).length == 1);
         static if (SQLITE_TESTS_ENABLED) {
             // the SQLite dialect writes INTEGER and AUTOINCREMENT since #96
             assert(db["users"].getCreateTableSQL() == "CREATE TABLE users (id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, flags INTEGER NULL, comment TEXT NULL, customer_fk INTEGER NULL)");
@@ -4306,7 +4306,7 @@ unittest {
     import hibernated.dialects.clickhousedialect : ClickHouseDialect;
 
     string[] names(DBInfo db, string table) {
-        return db.getCreateUniqueIndexSQL().filter!(s => s.canFind(" ON " ~ table ~ "(")).map!(s => s.split(" ")[3]).array;
+        return db.getCreateColumnIndexSQL().filter!(s => s.canFind(" ON " ~ table ~ "(")).map!(s => s.split(" ")[3]).array;
     }
     EntityMetaData schema = new SchemaInfoImpl!(UniqueParent, UniqueKeyId, UniquePart, UniqueOrder, UniqueOrderItem,
         UniqueShared, UniqueQuoted, UniqueLong);
@@ -4325,12 +4325,12 @@ unittest {
         assert(foreignKeys.length == 1);
         foreach (sql; foreignKeys)
             assert(sql.startsWith("ALTER TABLE") && sql.canFind("FOREIGN KEY"), sql);
-        assert(db.getCreateIndexSQL().length == foreignKeys.length + db.getCreateUniqueIndexSQL().length);
+        assert(db.getCreateIndexSQL().length == foreignKeys.length + db.getCreateColumnIndexSQL().length);
     }
     DBInfo db = new DBInfo(new MySQLDialect(), schema);
-    assert(db.getCreateUniqueIndexSQL().canFind(
+    assert(db.getCreateColumnIndexSQL().canFind(
         "CREATE UNIQUE INDEX uq_quoted_table_a_b_index ON `uq-quoted table`(`a-b`)"));
-    assert(new DBInfo(new ClickHouseDialect(), schema).getCreateUniqueIndexSQL().length == 0);
+    assert(new DBInfo(new ClickHouseDialect(), schema).getCreateColumnIndexSQL().length == 0);
 }
 
 // Names that PostgreSQL and SQLite would refuse: given twice, or taken by a table (#37)
@@ -4338,7 +4338,7 @@ unittest {
     import std.algorithm : canFind, startsWith;
 
     DBInfo db = new DBInfo(new SQLiteDialect(), new SchemaInfoImpl!(UniqueFirst, UniqueSecond, UniqueSecondNameIndex));
-    const sql = db.getCreateUniqueIndexSQL();
+    const sql = db.getCreateColumnIndexSQL();
     assert(sql.length == 4);
     assert(sql.canFind("CREATE UNIQUE INDEX unique_first_uq_same ON unique_first(value)"), sql.to!string);
     assert(sql.canFind("CREATE UNIQUE INDEX unique_second_uq_same ON unique_second(value)"), sql.to!string);
@@ -4452,4 +4452,93 @@ unittest {
     auto query = new QueryParser(schema, "FROM EnumEntity WHERE text IS NULL").makeSQL(new ClickHouseDialect());
     immutable limited = query.limitedSql(new ClickHouseDialect(), 0, 1);
     assert(limited.endsWith("IS NULL LIMIT 1 SETTINGS join_use_nulls = 1"), limited);
+}
+
+version (unittest) {
+    @Embeddable static class IndexedPart {
+        @Index int code;
+    }
+    @Entity static class IndexedParent {
+        @Id long id;
+        @Index string name;
+    }
+    @Entity static class SearchedRow : IndexedParent {
+        @Index("indexed_title") string title;
+        @Index @UniqueKey string twice;
+        @ManyToOne @JoinColumn("parent_fk") @Index("by_parent") IndexedParent parent;
+        @ManyToOne @JoinColumn("other_fk") IndexedParent other;
+        @Embedded("a") IndexedPart partA;
+        @Embedded("b") IndexedPart partB;
+        private int _depth;
+        @Index int getDepth() { return _depth; }
+        void setDepth(int depth) { _depth = depth; }
+    }
+    @Embeddable static class IndexedKey {
+        @Index long parent;
+        long line;
+    }
+    // a key and a reference that share a column, in both orders
+    @Entity static class IndexedKeyFirst {
+        @EmbeddedId IndexedKey id;
+        @ManyToOne @JoinColumn("parent") @UniqueKey IndexedParent owner;
+    }
+    @Entity static class IndexedKeyLast {
+        @ManyToOne @JoinColumn("parent") @UniqueKey IndexedParent owner;
+        @EmbeddedId IndexedKey id;
+    }
+    @Entity static class IndexedKeyColumn {
+        @ManyToOne @JoinColumn("parent") @Index("by_key") IndexedParent owner;
+        @EmbeddedId IndexedKey id;
+    }
+    // refused when compiling; @Transient keeps it out of the schema of this whole module
+    @Transient static class WrongIndexes {
+        @Id long id;
+        @Index @Embedded IndexedPart part;
+        @Index @OneToMany IndexedParent[] parents;
+        @Index @OneToOne("x") IndexedParent inverse;
+        @Index IndexedParent reference;
+    }
+}
+
+// @Index (#28)
+unittest {
+    import std.algorithm : canFind, sort;
+    import hibernated.dialects.clickhousedialect : ClickHouseDialect;
+
+    EntityMetaData schema = new SchemaInfoImpl!(SearchedRow, IndexedParent, IndexedPart);
+    foreach (Dialect dialect; [cast(Dialect) new MySQLDialect(), new PGSQLDialect(), new SQLiteDialect()]) {
+        DBInfo db = new DBInfo(dialect, schema);
+        assert(db.getCreateColumnIndexSQL().sort.release == [
+            "CREATE INDEX by_parent ON searched_row(parent_fk)",
+            "CREATE INDEX indexed_parent_name_index ON indexed_parent(name)",
+            "CREATE INDEX indexed_title ON searched_row(title)",
+            "CREATE INDEX searched_row_a_code_index ON searched_row(a_code)",
+            "CREATE INDEX searched_row_b_code_index ON searched_row(b_code)",
+            "CREATE INDEX searched_row_depth_index ON searched_row(depth)",
+            "CREATE INDEX searched_row_name_index ON searched_row(name)",
+            "CREATE UNIQUE INDEX searched_row_twice_index ON searched_row(twice)"], db.getCreateColumnIndexSQL().to!string);
+        assert(db.getCreateForeignKeySQL().length == 2);
+    }
+    // the foreign key uses the index of its column
+    const drops = new DBInfo(new MySQLDialect(), schema)["searched_row"].getDropIndexSQL();
+    assert(drops.canFind("DROP INDEX by_parent ON searched_row") && drops.canFind("DROP INDEX searched_row_other_fk_index ON searched_row"),
+        drops.to!string);
+    assert(new DBInfo(new ClickHouseDialect(), schema).getCreateIndexSQL().length == 0);
+
+    // a shared column has one index, the unique one if there is any
+    DBInfo shared_ = new DBInfo(new MySQLDialect(),
+        new SchemaInfoImpl!(IndexedKeyFirst, IndexedKeyLast, IndexedKeyColumn, IndexedParent, IndexedKey));
+    assert(shared_.getCreateColumnIndexSQL().sort.release == [
+        "CREATE INDEX by_key ON indexed_key_column(parent)",
+        "CREATE INDEX indexed_parent_name_index ON indexed_parent(name)",
+        "CREATE UNIQUE INDEX indexed_key_first_parent_index ON indexed_key_first(parent)",
+        "CREATE UNIQUE INDEX indexed_key_last_parent_index ON indexed_key_last(parent)"],
+        shared_.getCreateColumnIndexSQL().to!string);
+    // dropped with the foreign key, also when the column begins the primary key
+    assert(shared_["indexed_key_column"].getDropIndexSQL().canFind("DROP INDEX by_key ON indexed_key_column"));
+
+    static assert(__traits(compiles, getPropertyDef!(WrongIndexes, "reference")()));
+    static assert(!__traits(compiles, getPropertyDef!(WrongIndexes, "part")()));
+    static assert(!__traits(compiles, getPropertyDef!(WrongIndexes, "parents")()));
+    static assert(!__traits(compiles, getPropertyDef!(WrongIndexes, "inverse")()));
 }
