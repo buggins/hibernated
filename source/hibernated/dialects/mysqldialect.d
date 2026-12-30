@@ -229,7 +229,7 @@ class MySQLDialect : Dialect {
                 return "TINYINT" ~ modifiers;
                 ///sometimes referred to as a type code, that identifies the generic SQL type BLOB.
             case SqlType.BLOB:
-                return "BLOB";
+                return "BLOB" ~ modifiers;
                 ///somtimes referred to as a type code, that identifies the generic SQL type BOOLEAN.
             case SqlType.BOOLEAN:
                 return "TINYINT" ~ modifiers;

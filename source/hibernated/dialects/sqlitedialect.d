@@ -216,7 +216,7 @@ class SQLiteDialect : Dialect {
             case SqlType.NVARCHAR:
                 return "TEXT" ~ modifiers;
             case SqlType.BLOB:
-                return "BLOB";
+                return "BLOB" ~ modifiers;
             default:
                 return "TEXT";
         }

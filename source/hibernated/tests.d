@@ -605,6 +605,44 @@ unittest {
     assert(pgsql["role_users"].getCreateTableSQL() == "CREATE TABLE role_users (role_fk INT NOT NULL, user_fk BIGINT NOT NULL, PRIMARY KEY (role_fk, user_fk), UNIQUE (user_fk, role_fk))");
 }
 
+// @NotNull on byte[] and ubyte[] has to reach the column definition (#228)
+version (unittest) {
+    @Entity
+    static class NotNullBlobTest {
+        @Id long id;
+        @NotNull ubyte[] raw;
+        @NotNull byte[] signedRaw;
+        ubyte[] optionalRaw;
+    }
+}
+
+unittest {
+    import hibernated.dialects.mysqldialect;
+    import hibernated.dialects.pgsqldialect;
+    import hibernated.dialects.sqlitedialect;
+
+    EntityMetaData schema = new SchemaInfoImpl!NotNullBlobTest;
+    assert(new DBInfo(new SQLiteDialect(), schema)["not_null_blob_test"].getCreateTableSQL()
+            == "CREATE TABLE not_null_blob_test (id INTEGER NOT NULL PRIMARY KEY, raw BLOB NOT NULL, signed_raw BLOB NOT NULL, optional_raw BLOB NULL)");
+    assert(new DBInfo(new MySQLDialect(), schema)["not_null_blob_test"].getCreateTableSQL()
+            == "CREATE TABLE not_null_blob_test (id BIGINT NOT NULL PRIMARY KEY, raw BLOB NOT NULL, signed_raw BLOB NOT NULL, optional_raw BLOB NULL)");
+    assert(new DBInfo(new PGSQLDialect(), schema)["not_null_blob_test"].getCreateTableSQL()
+            == "CREATE TABLE not_null_blob_test (id BIGINT NOT NULL PRIMARY KEY, raw BYTEA NOT NULL, signed_raw BYTEA NOT NULL, optional_raw BYTEA NULL)");
+
+    DataSource ds = getUnitTestDataSource();
+    if (ds is null)
+        return; // DB tests disabled
+    SessionFactory factory = new SessionFactoryImpl(schema, getUnitTestDialect(), ds);
+    scope(exit) factory.close();
+    Connection conn = ds.getConnection();
+    scope(exit) conn.close();
+    factory.getDBMetaData().updateDBSchema(conn, true, true);
+    auto stmt = conn.createStatement();
+    scope(exit) stmt.close();
+    assertThrown!Exception(stmt.executeUpdate("INSERT INTO not_null_blob_test (id, raw, signed_raw) VALUES (1, NULL, X'00')"));
+    stmt.executeUpdate("INSERT INTO not_null_blob_test (id, raw, signed_raw, optional_raw) VALUES (2, X'01', X'02', NULL)");
+}
+
 version (unittest) {
     // tables that refer to each other (#174)
     @Entity
