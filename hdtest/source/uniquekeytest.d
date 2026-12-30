@@ -26,6 +26,8 @@ class Badge {
     @UniqueKey string label;
     @UniqueKey("badge_mail_uq") @Null string mail;
     @ManyToOne @JoinColumn("owner_fk") @UniqueKey("badge_owner_uq") BadgeOwner owner;
+    @Index string city;
+    @Index("badge_issuer") @ManyToOne @JoinColumn("issuer_fk") BadgeOwner issuer;
     BadgeCode code;
     @Embedded("old") BadgeCode oldCode;
 }
@@ -41,6 +43,8 @@ class UniqueKeyTest : HibernateTest {
         b.id = id;
         b.label = "label " ~ cast(char)('a' + id);
         b.owner = owner;
+        b.city = "Lisbon"; // the same for all
+        b.issuer = owner;
         b.code = new BadgeCode();
         b.code.serial = cast(int) id;
         b.oldCode = new BadgeCode();
@@ -99,6 +103,27 @@ class UniqueKeyTest : HibernateTest {
         else
             enum expected = 3;
         assert(sess.createQuery("FROM Badge").list!Badge().length == expected);
+    }
+
+    /// @Index: created with the table, and duplicates are fine (#28)
+    @Test("index.created")
+    void indexTest() {
+        Connection conn = buildDataSource(connectionParams).getConnection();
+        scope(exit) conn.close();
+        Statement stmt = conn.createStatement();
+        scope(exit) stmt.close();
+        version (USE_SQLITE)
+            enum query = "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name IN ('badge_city_index', 'badge_issuer')";
+        else version (USE_MYSQL)
+            enum query = "SELECT count(*) FROM information_schema.statistics WHERE table_schema = database()"
+                ~ " AND non_unique = 1 AND index_name IN ('badge_city_index', 'badge_issuer')";
+        else version (USE_PGSQL)
+            enum query = "SELECT count(*) FROM pg_indexes WHERE indexname IN ('badge_city_index', 'badge_issuer')";
+        else // none
+            enum query = "SELECT 2 + count() FROM system.data_skipping_indices WHERE table = 'badge'";
+        auto rs = stmt.executeQuery(query);
+        scope(exit) rs.close();
+        assert(rs.next() && rs.getLong(1) == 2);
     }
 
     @Test("uniquekey.existing-tables")

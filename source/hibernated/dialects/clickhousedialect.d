@@ -108,10 +108,10 @@ class ClickHouseDialect : Dialect {
         return " SETTINGS mutations_sync = 2";
     }
 
-    /// Data-skipping index; ClickHouse has no B-tree secondary indexes.
+    /// Left out: ClickHouse has no secondary indexes that find rows. A data-skipping index helps only when the column
+    /// follows the order of the primary key, which hibernated can't know.
     override string getIndexSQL(string tableName, string indexName, string[] columnNames) {
-        return "ALTER TABLE " ~ quoteIfNeeded(tableName) ~ " ADD INDEX " ~ quoteIfNeeded(indexName) ~ " "
-            ~ createFieldListSQL(columnNames) ~ " TYPE minmax GRANULARITY 1";
+        return null;
     }
 
     override string getDropIndexSQL(string tableName, string indexName) {

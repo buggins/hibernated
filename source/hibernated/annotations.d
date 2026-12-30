@@ -278,6 +278,18 @@ struct UniqueKey {
     immutable string name;
 }
 
+/**
+ * - @Index or @Index() - an index for the column of a property, to find rows by it faster
+ * - @Index(indexName) - the same, with a specified index name
+ * The property is a simple one, or a reference with a column in this table (@ManyToOne, or @OneToOne with @JoinColumn).
+ * Like the index of `UniqueKey`, it is created together with the table, and it is named by the same rules; MySQL's limits
+ * for long columns apply, too. A column with a @UniqueKey needs no other index and gets none. ClickHouse has no such
+ * indexes, so they are left out there: it finds rows by the primary key.
+ */
+struct Index {
+    immutable string name;
+}
+
 
 /**
  * @OneToOne(propertyName) - referenced object uses one-to-one relation, propertyName is referenced entity's property to join with current entity's primary key.
