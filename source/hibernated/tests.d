@@ -605,6 +605,81 @@ unittest {
     assert(pgsql["role_users"].getCreateTableSQL() == "CREATE TABLE role_users (role_fk INT NOT NULL, user_fk BIGINT NOT NULL, PRIMARY KEY (role_fk, user_fk), UNIQUE (user_fk, role_fk))");
 }
 
+// @NotNull on byte[] and ubyte[] has to reach the column definition (#228)
+version (unittest) {
+    @Entity
+    static class NotNullBlobTest {
+        @Id long id;
+        @NotNull ubyte[] raw;
+        @NotNull byte[] signedRaw;
+        ubyte[] optionalRaw;
+    }
+}
+
+unittest {
+    import hibernated.dialects.mysqldialect;
+    import hibernated.dialects.pgsqldialect;
+    import hibernated.dialects.sqlitedialect;
+
+    EntityMetaData schema = new SchemaInfoImpl!NotNullBlobTest;
+    assert(new DBInfo(new SQLiteDialect(), schema)["not_null_blob_test"].getCreateTableSQL()
+            == "CREATE TABLE not_null_blob_test (id INTEGER NOT NULL PRIMARY KEY, raw BLOB NOT NULL, signed_raw BLOB NOT NULL, optional_raw BLOB NULL)");
+    assert(new DBInfo(new MySQLDialect(), schema)["not_null_blob_test"].getCreateTableSQL()
+            == "CREATE TABLE not_null_blob_test (id BIGINT NOT NULL PRIMARY KEY, raw BLOB NOT NULL, signed_raw BLOB NOT NULL, optional_raw BLOB NULL)");
+    assert(new DBInfo(new PGSQLDialect(), schema)["not_null_blob_test"].getCreateTableSQL()
+            == "CREATE TABLE not_null_blob_test (id BIGINT NOT NULL PRIMARY KEY, raw BYTEA NOT NULL, signed_raw BYTEA NOT NULL, optional_raw BYTEA NULL)");
+
+    DataSource ds = getUnitTestDataSource();
+    if (ds is null)
+        return; // DB tests disabled
+    SessionFactory factory = new SessionFactoryImpl(schema, getUnitTestDialect(), ds);
+    scope(exit) factory.close();
+    Connection conn = ds.getConnection();
+    scope(exit) conn.close();
+    factory.getDBMetaData().updateDBSchema(conn, true, true);
+    auto stmt = conn.createStatement();
+    scope(exit) stmt.close();
+    assertThrown!Exception(stmt.executeUpdate("INSERT INTO not_null_blob_test (id, raw, signed_raw) VALUES (1, NULL, X'00')"));
+    stmt.executeUpdate("INSERT INTO not_null_blob_test (id, raw, signed_raw, optional_raw) VALUES (2, X'01', X'02', NULL)");
+}
+
+// A blob key or a generated blob must not pick up PRIMARY KEY or DEFAULT '': MySQL refuses a BLOB
+// key without a length, and MySQL 5.7 and 8.4 refuse BLOB DEFAULT '' (#228).
+version (unittest) {
+    @Entity
+    static class BlobIdKeyTest {
+        @Id ubyte[] id;
+    }
+
+    @Entity
+    static class BlobGeneratedTest {
+        @Id long id;
+        @Generated ubyte[] g;
+    }
+}
+
+unittest {
+    import hibernated.dialects.mysqldialect;
+    import hibernated.dialects.pgsqldialect;
+    import hibernated.dialects.sqlitedialect;
+
+    EntityMetaData idSchema = new SchemaInfoImpl!BlobIdKeyTest;
+    assert(new DBInfo(new SQLiteDialect(), idSchema)["blob_id_key_test"].getCreateTableSQL()
+            == "CREATE TABLE blob_id_key_test (id BLOB NULL)");
+    assert(new DBInfo(new MySQLDialect(), idSchema)["blob_id_key_test"].getCreateTableSQL()
+            == "CREATE TABLE blob_id_key_test (id BLOB NULL)");
+    assert(new DBInfo(new PGSQLDialect(), idSchema)["blob_id_key_test"].getCreateTableSQL()
+            == "CREATE TABLE blob_id_key_test (id BYTEA NULL)");
+
+    EntityMetaData genSchema = new SchemaInfoImpl!BlobGeneratedTest;
+    assert(new DBInfo(new SQLiteDialect(), genSchema)["blob_generated_test"].getCreateTableSQL()
+            == "CREATE TABLE blob_generated_test (id INTEGER NOT NULL PRIMARY KEY, g BLOB NULL)");
+    assert(new DBInfo(new MySQLDialect(), genSchema)["blob_generated_test"].getCreateTableSQL()
+            == "CREATE TABLE blob_generated_test (id BIGINT NOT NULL PRIMARY KEY, g BLOB NULL)");
+    assert(new DBInfo(new PGSQLDialect(), genSchema)["blob_generated_test"].getCreateTableSQL()
+            == "CREATE TABLE blob_generated_test (id BIGINT NOT NULL PRIMARY KEY, g BYTEA NULL)");
+}
+
 version (unittest) {
     // tables that refer to each other (#174)
     @Entity

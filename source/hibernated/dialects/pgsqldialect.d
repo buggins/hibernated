@@ -229,7 +229,7 @@ class PGSQLDialect : Dialect {
             case SqlType.NVARCHAR:
                 return "TEXT" ~ modifiers;
             case SqlType.BLOB:
-                return "BYTEA";
+                return "BYTEA" ~ nullablility;
             default:
                 return "TEXT";
         }
