@@ -248,7 +248,8 @@ const string UUID_GENERATOR = "std.uuid.randomUUID().toString()";
 
 /**
  * @NotNull or @NotNull() - mark entity property as not null (NULLs are not allowed in DB)
- * If neither @NotNull nor @Null specified, nullability will be derived from field type (e.g. NotNull for int, long; Null for string, byte[], Nullable!int)
+ * If neither @NotNull nor @Null specified, nullability is derived from the property's type: see `Null`.
+ * It has no effect on `byte[]` and `ubyte[]` in SQLite, MySQL and PostgreSQL yet: their columns allow NULL (#228).
  */
 struct NotNull {
     immutable bool dummy;
@@ -256,7 +257,19 @@ struct NotNull {
 
 /**
  * - @Null or @Null() - mark entity property as nullable (NULLs are allowed in DB)
- * - If neither @NotNull nor @Null specified, nullability will be derived from field type (e.g. NotNull for int, long; Null for String, byte[], Nullable!int)
+ * - If neither @NotNull nor @Null specified, nullability is derived from the property's type:
+ *   - NULL is allowed for `Nullable!int` and the other `Nullable` types, `String`, `byte[]`, `ubyte[]`, and references to
+ *     other entities;
+ *   - it isn't for `int` and the other numbers, `bool`, dates, times, and `string`.
+ *
+ * A `string` that was never set is null, and saving it fails unless the property has @Null. `""` can be saved, but some
+ * empty strings are null in D, such as the result of `"".idup`. ClickHouse differs: inserting a null `string` stores an
+ * empty one, and only updating to null fails.
+ *
+ * The same goes for the properties of an @Embeddable class. An embedded object that is null is saved with the default
+ * values of its properties, which don't always fit: `string` is null, `float` and `double` are NaN, which SQLite stores as
+ * NULL, and dates are in the year 1, which ClickHouse refuses. Where the object can be null, use `Nullable` types, and @Null
+ * for a `string`. (@Null on an `int` or a `Date` only changes the column: such a property always has a value.)
  */
 struct Null {
     immutable bool dummy;

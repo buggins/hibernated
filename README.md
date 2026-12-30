@@ -81,6 +81,22 @@ When a query returns an object that the session already knows, it's the same obj
 
 `refresh` reads an object with its relations again and discards the changes that aren't saved.
 
+## NULL:
+
+Whether a column allows NULL follows from the type of the property. `Nullable!int` and the like, `String`, `ubyte[]` and
+references do; `int`, `bool`, dates and also `string` don't. `@Null` and `@NotNull` change that:
+
+```D
+@Embeddable
+class Address {
+    @Null string zip;   // optional
+    string city;        // has to be set: a null string is refused
+}
+```
+
+Where an embedded object can be null, use `Nullable` types for its properties, and `@Null` for a `string`. It is read
+back as an object whose properties are null. The docs of `@Null` have the details, also about empty strings and ClickHouse.
+
 ## Paging:
 
 `setFirstResult` and `setMaxResults` read a part of a result:
