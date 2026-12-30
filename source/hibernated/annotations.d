@@ -249,7 +249,6 @@ const string UUID_GENERATOR = "std.uuid.randomUUID().toString()";
 /**
  * @NotNull or @NotNull() - mark entity property as not null (NULLs are not allowed in DB)
  * If neither @NotNull nor @Null specified, nullability is derived from the property's type: see `Null`.
- * It has no effect on `byte[]` and `ubyte[]` in SQLite, MySQL and PostgreSQL yet: their columns allow NULL (#228).
  */
 struct NotNull {
     immutable bool dummy;
