@@ -4617,3 +4617,96 @@ unittest {
     static assert(!__traits(compiles, getPropertyDef!(WrongIndexes, "parents")()));
     static assert(!__traits(compiles, getPropertyDef!(WrongIndexes, "inverse")()));
 }
+
+version (unittest) {
+    @Entity @Table("hook_row") static class HookRow {
+        @Id @Generated long id;
+        @UniqueKey string name;
+        @UniqueKey @Null string mail;
+        @ManyToOne @UniqueKey HookParent parent;
+    }
+    @Entity @Table("hook_parent") static class HookParent {
+        @Id long id;
+    }
+}
+
+// The hooks for databases such as SQL Server: they are told what they need, and by default change nothing (#233)
+unittest {
+    import hibernated.query : QueryParser;
+    import std.algorithm : canFind, filter;
+    import std.array : array;
+
+    EntityMetaData schema = new SchemaInfoImpl!(HookRow, HookParent);
+    static class HookDialect : SQLiteDialect {
+        string[] log;
+        override string getNullableUniqueIndexSQL(string tableName, string indexName, string[] columnNames, string[] nullable) {
+            assert(columnNames == nullable);
+            return super.getNullableUniqueIndexSQL(tableName, indexName, columnNames, nullable) ~ " WHERE "
+                ~ nullable[0] ~ " IS NOT NULL";
+        }
+        override string getPagingSQL(int firstResult, int maxResults, bool ordered) {
+            return (ordered ? "ordered " : "unordered ") ~ super.getPagingSQL(firstResult, maxResults, ordered);
+        }
+        override string getInsertWithKeySQL(string query, const EntityInfo entity) {
+            log ~= entity.name;
+            return super.getInsertWithKeySQL(query, entity);
+        }
+    }
+    auto dialect = new HookDialect();
+
+    // unique indexes of columns that can be NULL, a reference among them
+    string[] uniqueIndexes(Dialect d) {
+        return new DBInfo(d, schema).getCreateIndexSQL().filter!(s => s.canFind("UNIQUE")).array;
+    }
+    const plain = uniqueIndexes(new SQLiteDialect()), hooked = uniqueIndexes(dialect);
+    assert(plain.length == 3 && hooked.length == 3);
+    foreach (i, sql; plain) {
+        immutable column = sql.canFind("(name)") ? null : sql.canFind("(mail)") ? "mail" : "hook_parent_fk";
+        assert(hooked[i] == sql ~ (column is null ? "" : " WHERE " ~ column ~ " IS NOT NULL"), hooked[i]);
+    }
+
+    // whether a query is ordered
+    string paged(string hql) {
+        return new QueryParser(schema, hql).makeSQL(dialect).limitedSql(dialect, 0, 3);
+    }
+    assert(paged("FROM HookParent ORDER BY id").canFind(" ordered LIMIT 3"));
+    assert(paged("FROM HookParent WHERE id > 1").canFind(" unordered LIMIT 3"));
+
+    // inserts with a key that is set, where the database could generate it
+    if (!DB_TESTS_ENABLED)
+        return;
+    DataSource ds = getUnitTestDataSource();
+    if (ds is null)
+        return;
+    static if (SQLITE_TESTS_ENABLED) {
+        SessionFactory factory = new SessionFactoryImpl(schema, new SQLiteDialect(), ds);
+        void updateSchema(bool create) {
+            Connection conn = ds.getConnection(); // the pool's only one
+            scope(exit) conn.close();
+            factory.getDBMetaData().updateDBSchema(conn, true, create);
+        }
+        updateSchema(true);
+        scope(exit) updateSchema(false);
+        SessionFactory hookedFactory = new SessionFactoryImpl(schema, dialect, ds);
+        Session sess = hookedFactory.openSession();
+        scope(exit) sess.close();
+        void add(long id, string name, bool persist = false) {
+            auto row = new HookRow();
+            row.id = id;
+            row.name = name;
+            if (persist)
+                sess.persist(row);
+            else
+                sess.save(row);
+            assert(id == 0 ? row.id != 0 : row.id == id);
+        }
+        add(0, "generated");
+        auto parent = new HookParent();
+        parent.id = 1;
+        sess.save(parent); // the database generates no key here
+        assert(dialect.log.length == 0);
+        add(20, "saved");
+        add(30, "persisted", true);
+        assert(dialect.log == ["HookRow", "HookRow"]);
+    }
+}
