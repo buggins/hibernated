@@ -1339,6 +1339,9 @@ unittest {
         string[] createIndexes = db.getCreateIndexSQL();
 //        foreach(t; createIndexes)
 //            writeln(t);
+        // updateDBSchema creates the indexes of @UniqueKey, and only for new tables (#37)
+        assert(db.getCreateUniqueIndexSQL() == ["CREATE UNIQUE INDEX t1_name_index ON t1(name)"]);
+        assert(db.getCreateUniqueIndexSQL(["t1"]).length == 0 && db.getCreateUniqueIndexSQL(["users"]).length == 1);
         static if (SQLITE_TESTS_ENABLED) {
             // the SQLite dialect writes INTEGER and AUTOINCREMENT since #96
             assert(db["users"].getCreateTableSQL() == "CREATE TABLE users (id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, flags INTEGER NULL, comment TEXT NULL, customer_fk INTEGER NULL)");
@@ -4235,5 +4238,151 @@ unittest {
             assert(e.msg.canFind("fails"), e.msg); // it may need fewer queries, too
         counting.failAt = 0;
         check(sess.createQuery("FROM GraphNode").list!GraphNode());
+    }
+}
+
+version (unittest) {
+    @Entity static class UniqueParent {
+        @Id long id;
+    }
+    @Embeddable static class UniqueKeyId {
+        long parent;
+        long line;
+    }
+    @Embeddable static class UniquePart {
+        @UniqueKey int serial;
+        @UniqueKey("tag_uq") string tag;
+    }
+    // equal chosen names: order + item_code and order_item + code
+    @Entity @Table("uq_order") static class UniqueOrder {
+        @Id long id;
+        @UniqueKey string itemCode;
+    }
+    @Entity @Table("uq_order_item") static class UniqueOrderItem {
+        @Id long id;
+        @UniqueKey string code;
+        UniquePart part;
+        @ManyToOne UniqueParent parent;
+    }
+    // the relation shares a column with the key before it
+    @Entity @Table("uq_shared") static class UniqueShared {
+        @EmbeddedId UniqueKeyId id;
+        @ManyToOne @JoinColumn("parent") @UniqueKey UniqueParent owner;
+    }
+    @Entity @Table("`uq-quoted table`") static class UniqueQuoted {
+        @Id long id;
+        @Column("`a-b`") @UniqueKey int value;
+    }
+    @Entity @Table("a_table_with_a_rather_long_name_in_the_schema") static class UniqueLong {
+        @Id long id;
+        @UniqueKey int alsoARatherLongName;
+        @UniqueKey int alsoARatherLongNote;
+    }
+    // one given name for two tables, from a base class
+    static class UniqueBase {
+        @Id long id;
+        @UniqueKey("uq_same") int value;
+    }
+    @Entity static class UniqueFirst : UniqueBase {
+        @UniqueKey("uq_once") int other;
+    }
+    @Entity static class UniqueSecond : UniqueBase {
+        @UniqueKey string name;
+    }
+    // named like the default index of UniqueSecond.name
+    @Entity static class UniqueSecondNameIndex {
+        @Id long id;
+    }
+    @Entity static class UniqueTaken {
+        @Id long id;
+        @UniqueKey("uq_taken") int value;
+    }
+}
+
+// The names of unique indexes, and which columns get one (#37)
+unittest {
+    import std.algorithm : canFind, filter, map, startsWith;
+    import std.array : array, split;
+    import hibernated.dialects.clickhousedialect : ClickHouseDialect;
+
+    string[] names(DBInfo db, string table) {
+        return db.getCreateUniqueIndexSQL().filter!(s => s.canFind(" ON " ~ table ~ "(")).map!(s => s.split(" ")[3]).array;
+    }
+    EntityMetaData schema = new SchemaInfoImpl!(UniqueParent, UniqueKeyId, UniquePart, UniqueOrder, UniqueOrderItem,
+        UniqueShared, UniqueQuoted, UniqueLong);
+    foreach (Dialect dialect; [cast(Dialect) new MySQLDialect(), new PGSQLDialect(), new SQLiteDialect()]) {
+        DBInfo db = new DBInfo(dialect, schema);
+        const order = names(db, "uq_order");
+        const item = names(db, "uq_order_item");
+        assert(order.length == 1 && order[0].startsWith("uq_order_item_code_index_"), order[0]);
+        assert(item.length == 3 && item[0].startsWith("uq_order_item_code_index_") && item[0] != order[0], item[0]);
+        assert(item[1 .. $] == ["uq_order_item_serial_index", "uq_order_item_tag_uq"]); // embedded
+        assert(names(db, "uq_shared") == ["uq_shared_parent_index"]);
+        const lengthy = names(db, "a_table_with_a_rather_long_name_in_the_schema");
+        assert(lengthy.length == 2 && lengthy[0].length == 63 && lengthy[1].length == 63 && lengthy[0] != lengthy[1]);
+        // foreign keys apart from the indexes
+        const foreignKeys = db.getCreateForeignKeySQL();
+        assert(foreignKeys.length == 1);
+        foreach (sql; foreignKeys)
+            assert(sql.startsWith("ALTER TABLE") && sql.canFind("FOREIGN KEY"), sql);
+        assert(db.getCreateIndexSQL().length == foreignKeys.length + db.getCreateUniqueIndexSQL().length);
+    }
+    DBInfo db = new DBInfo(new MySQLDialect(), schema);
+    assert(db.getCreateUniqueIndexSQL().canFind(
+        "CREATE UNIQUE INDEX uq_quoted_table_a_b_index ON `uq-quoted table`(`a-b`)"));
+    assert(new DBInfo(new ClickHouseDialect(), schema).getCreateUniqueIndexSQL().length == 0);
+}
+
+// Names that PostgreSQL and SQLite would refuse: given twice, or taken by a table (#37)
+unittest {
+    import std.algorithm : canFind, startsWith;
+
+    DBInfo db = new DBInfo(new SQLiteDialect(), new SchemaInfoImpl!(UniqueFirst, UniqueSecond, UniqueSecondNameIndex));
+    const sql = db.getCreateUniqueIndexSQL();
+    assert(sql.length == 4);
+    assert(sql.canFind("CREATE UNIQUE INDEX unique_first_uq_same ON unique_first(value)"), sql.to!string);
+    assert(sql.canFind("CREATE UNIQUE INDEX unique_second_uq_same ON unique_second(value)"), sql.to!string);
+    assert(sql.canFind("CREATE UNIQUE INDEX uq_once ON unique_first(other)"), sql.to!string);
+    assert(sql.canFind!(s => s.startsWith("CREATE UNIQUE INDEX unique_second_name_index_")), sql.to!string);
+}
+
+// A table whose unique index can't be created isn't kept, or the next call would take it for complete (#37)
+unittest {
+    import std.algorithm : canFind;
+
+    if (!DB_TESTS_ENABLED)
+        return;
+    DataSource ds = getUnitTestDataSource();
+    if (ds is null)
+        return;
+    static if (SQLITE_TESTS_ENABLED) {
+        static class NoDropDialect : SQLiteDialect {
+            private bool indexFailed;
+            override string getUniqueIndexSQL(string tableName, string indexName, string[] columnNames) {
+                scope(exit) indexFailed = true;
+                return super.getUniqueIndexSQL(tableName, indexName, columnNames);
+            }
+            override string quoteIfNeeded(string ident) const {
+                return indexFailed ? "no valid name" : super.quoteIfNeeded(ident);
+            }
+        }
+        auto schema = new SchemaInfoImpl!(UniqueTaken);
+        DBInfo db = new DBInfo(new SQLiteDialect(), schema);
+        Connection conn = ds.getConnection();
+        scope(exit) conn.close();
+        unitTestExecuteBatch(conn, ["DROP TABLE IF EXISTS uq_other", "CREATE TABLE uq_other (a int)",
+            "CREATE UNIQUE INDEX uq_taken ON uq_other(a)"]);
+        foreach (dropTables; [true, false]) {
+            assertThrown(db.updateDBSchema(conn, dropTables, true));
+            assert(db.getExistingTables(conn).length == 0);
+        }
+        // when it can't be dropped either, the error says so
+        const e = collectException(new DBInfo(new NoDropDialect(), schema).updateDBSchema(conn, false, true));
+        assert(e !is null && e.msg.canFind("unique_taken was created without") && e.msg.canFind("uq_taken"), e.msg);
+        assert(db.getExistingTables(conn) == ["unique_taken"]);
+        db.updateDBSchema(conn, true, false);
+        unitTestExecuteBatch(conn, ["DROP TABLE uq_other"]);
+        db.updateDBSchema(conn, false, true);
+        db.updateDBSchema(conn, true, false);
     }
 }
