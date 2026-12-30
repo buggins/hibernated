@@ -181,6 +181,7 @@ public:
     immutable bool key;
     immutable bool generated;
     immutable bool nullable;
+    /// The name given in `@UniqueKey`, empty if the table chooses it, or null if the property isn't unique.
     immutable string uniqueIndex;
     immutable RelationType relation;
     immutable bool lazyLoad;
@@ -842,10 +843,10 @@ string getJoinColumnName(T, string m)() {
     return name;
 }
 
-/// Given an Entity class and a property annocated with @UniqueKey, determine a name to use for the index.
+/// The index name given in a property's @UniqueKey: empty if there is none, so that the table chooses one, or null
+/// without the annotation.
 string getUniqueIndexName(T, string m)() {
     string name = null;
-    immutable string defValue = camelCaseToUnderscoreDelimited(getEntityName!T) ~ "_" ~ camelCaseToUnderscoreDelimited(getPropertyName!(T,m)()) ~ "_index";
     static if (is(typeof(__traits(getMember, T, m)) == function)) {
         // function: check overloads
     Louter:
@@ -853,10 +854,10 @@ string getUniqueIndexName(T, string m)() {
             static if (isGetterFunction!(overload, m)) {
                 foreach(a; __traits(getAttributes, overload)) {
                     static if (is(typeof(a) == UniqueKey)) {
-                        name = applyDefault(a.name, defValue);
+                        name = applyDefault(a.name, "");
                         break Louter;
                     } else static if (a.stringof == UniqueKey.stringof) {
-                        name = defValue;
+                        name = "";
                         break Louter;
                     }
                 }
@@ -865,10 +866,10 @@ string getUniqueIndexName(T, string m)() {
     } else {
         foreach(a; __traits(getAttributes, __traits(getMember,T,m))) {
             static if (is(typeof(a) == UniqueKey)) {
-                name = applyDefault(a.name, defValue);
+                name = applyDefault(a.name, "");
                 break;
             } else static if (a.stringof == UniqueKey.stringof) {
-                name = defValue;
+                name = "";
                 break;
             }
         }
@@ -4023,6 +4024,36 @@ class DBInfo {
                 add(new TableInfo(this, entity));
         }
         sortTables();
+        resolveIndexNames();
+    }
+
+    /// PostgreSQL and SQLite want index names that no other index or table uses. A name given to several indexes (a base
+    /// class shares its annotations with every entity) becomes `<table>_<name>`; where a chosen name is still taken, it
+    /// gets a hash of its table and column. The result doesn't depend on the order of the tables.
+    private void resolveIndexNames() {
+        static string key(string name, const Dialect dialect) {
+            return plainIdentifier(name, dialect).toLower;
+        }
+        int[string] countUses() {
+            int[string] uses;
+            foreach(table; tables) {
+                uses[key(table.tableName, dialect)]++;
+                foreach(index; table.indexes)
+                    if (index.isUnique)
+                        uses[key(index.uniqueName, dialect)]++;
+            }
+            return uses;
+        }
+        auto uses = countUses();
+        foreach(table; tables)
+            foreach(index; table.indexes)
+                if (index.isUnique && !index.chosenName && uses[key(index.uniqueName, dialect)] > 1)
+                    table.chooseUniqueName(index, index.uniqueName, index.columnNames[0]);
+        uses = countUses();
+        foreach(table; tables)
+            foreach(index; table.indexes)
+                if (index.isUnique && index.chosenName && uses[key(index.uniqueName, dialect)] > 1)
+                    index.uniqueName = limitIndexName(index.uniqueName, table.tableName, index.columnNames[0], true);
     }
 
     TableInfo[] tables;
@@ -4053,6 +4084,10 @@ class DBInfo {
 
     /// drop and/or create tables and indexes in DB using specified connection
     ///
+    /// A created table gets the indexes of its `@UniqueKey` properties (#37); if one can't be created, the new table is
+    /// dropped again, so that the next call doesn't take it for complete. A table that exists already is left as it is,
+    /// without them. Foreign keys are not created: see `getCreateForeignKeySQL`.
+    ///
     /// Dropping isn't atomic: when a statement fails, e.g. because a table outside the schema refers to one of these,
     /// tables dropped before it stay dropped, and on MySQL tables that refer to each other have lost the foreign keys
     /// between them.
@@ -4062,8 +4097,6 @@ class DBInfo {
         string[] batch;
         if (dropTables)
             batch ~= getDropTableSQL(existingTables);
-        if (createTables)
-            batch ~= getCreateTableSQL(dropTables ? null : existingTables);
         try {
             Statement stmt = conn.createStatement();
             scope(exit) stmt.close();
@@ -4072,8 +4105,34 @@ class DBInfo {
             foreach(sql; batch) {
                 stmt.executeUpdate(sql);
             }
+            if (createTables) {
+                const kept = arrayToMap(dropTables ? null : existingTables);
+                foreach(table; tables)
+                    if ((table.tableName in kept) is null)
+                        createTable(stmt, table);
+            }
         } catch (Exception e) {
             throw new HibernatedException(e);
+        }
+    }
+
+    private static void createTable(Statement stmt, TableInfo table) {
+        immutable createTableSQL = table.getCreateTableSQL();
+        trace("Generating table SQL: ", createTableSQL);
+        stmt.executeUpdate(createTableSQL);
+        try {
+            foreach(index; table.indexes)
+                foreach(sql; index.getCreateUniqueIndexSQL())
+                    stmt.executeUpdate(sql);
+        } catch (Exception e) {
+            if (collectException(stmt.executeUpdate(table.getDropTableSQL())) !is null) {
+                // the error of the index is the one to report, but the next call would take this table for complete
+                auto incomplete = new HibernatedException(e);
+                incomplete.msg = "Table " ~ table.tableName ~ " was created without all of its unique indexes, and dropping"
+                    ~ " it again failed. Drop it before the next updateDBSchema, which would keep it as it is: " ~ e.msg;
+                throw incomplete;
+            }
+            throw e;
         }
     }
 
@@ -4121,6 +4180,8 @@ class DBInfo {
         }
         return res;
     }
+    /// Statements for all indexes and foreign keys. `updateDBSchema` creates the unique indexes itself: to add only the
+    /// foreign keys after it, use `getCreateForeignKeySQL`.
     string[] getCreateIndexSQL(string[] existingTables = null) {
         auto map = arrayToMap(existingTables);
         string[] res;
@@ -4128,6 +4189,23 @@ class DBInfo {
             if (existingTables is null || (table.tableName in map) is null)
                 res ~= table.getCreateIndexSQL();
         }
+        return res;
+    }
+    /// Like `getCreateIndexSQL`, but only the unique indexes, or only the foreign keys.
+    string[] getCreateUniqueIndexSQL(string[] existingTables = null) {
+        return getIndexSQL(existingTables, index => index.getCreateUniqueIndexSQL());
+    }
+    /// ditto
+    string[] getCreateForeignKeySQL(string[] existingTables = null) {
+        return getIndexSQL(existingTables, index => index.getCreateForeignKeySQL());
+    }
+    private string[] getIndexSQL(string[] existingTables, string[] delegate(IndexInfo) statements) {
+        auto map = arrayToMap(existingTables);
+        string[] res;
+        foreach(table; tables)
+            if (existingTables is null || (table.tableName in map) is null)
+                foreach(index; table.indexes)
+                    res ~= statements(index);
         return res;
     }
     /// Statements that drop these tables, or those of them in `existingTables`. On MySQL they fail for tables that refer
@@ -4184,6 +4262,36 @@ class DBInfo {
                     return true;
         return false;
     }
+}
+
+/// An identifier for an index chosen from the names of a table and a column: at most 63 bytes (PostgreSQL cuts longer
+/// names, MySQL refuses more than 64 characters), with a hash of both names when it is cut or `withHash` is set.
+private string limitIndexName(string name, string tableName, string columnName, bool withHash = false) {
+    import std.digest : LetterCase, toHexString;
+    import std.digest.md : md5Of;
+
+    enum maxLength = 63;
+    if (name.length <= maxLength && !withHash)
+        return name;
+    immutable hash = md5Of(tableName ~ "\0" ~ columnName);
+    immutable string suffix = "_" ~ toHexString!(LetterCase.lower)(hash)[0 .. 8].idup;
+    size_t end = name.length;
+    if (end > maxLength - suffix.length) {
+        end = maxLength - suffix.length;
+        while (end > 0 && (name[end] & 0xC0) == 0x80) // not inside a UTF-8 sequence
+            end--;
+    }
+    return name[0 .. end] ~ suffix;
+}
+
+/// `name` as a part of an identifier that needs no quotes: `"user-data"` gives `user_data`.
+private string plainIdentifier(string name, const Dialect dialect) {
+    if (name.length > 2 && name[0] == dialect.openQuote)
+        name = name[1 .. $ - 1];
+    char[] res;
+    foreach (char c; name)
+        res ~= c >= 0x80 || std.ascii.isAlphaNum(c) || c == '_' ? c : '_';
+    return res.idup;
 }
 
 /// information about table in DB
@@ -4254,7 +4362,7 @@ class TableInfo {
                     columnNameMap[col.columnName].setNullability(pi);
                 }
                 if (pi.simple && pi.uniqueIndex !is null) //pi.unique)
-                    addUniqueColumnIndex(pi);
+                    addUniqueColumnIndex(pi, col.columnName);
             } else if (pi.manyToMany) {
                 addJoinTable(pi);
             }
@@ -4279,25 +4387,40 @@ class TableInfo {
             schema.add(t);
         }
     }
-    void addUniqueColumnIndex(const PropertyInfo pi) {
-        assert(pi.columnName !is null);
+    /// The name of a `@UniqueKey` property's index: the given one, or `<table>_<column>_index`. An embeddable class can be
+    /// used several times, in one table or in several, so a name given there is used as `<table>_<name>`.
+    private void setUniqueName(IndexInfo index, const PropertyInfo property, string columnName) {
+        if (property.uniqueIndex.length > 0 && property.entity is entity)
+            index.uniqueName = property.uniqueIndex;
+        else
+            chooseUniqueName(index, property.uniqueIndex, columnName);
+    }
+    private void chooseUniqueName(IndexInfo index, string given, string columnName) {
+        string name = plainIdentifier(tableName, schema.dialect) ~ "_"
+            ~ (given.length > 0 ? plainIdentifier(given, schema.dialect) : plainIdentifier(columnName, schema.dialect) ~ "_index");
+        if (std.ascii.isDigit(name[0]))
+            name = "_" ~ name;
+        index.uniqueName = limitIndexName(name, tableName, columnName);
+        index.chosenName = true;
+    }
+    private void addUniqueColumnIndex(const PropertyInfo property, string columnName) {
+        foreach(existing; indexes)
+            if (existing.isUnique && existing.columnNames == [columnName])
+                return; // a relation and a key property that share the column
         IndexInfo index = new IndexInfo(this, IndexType.Unique);
-        index.indexName = pi.uniqueIndex;
-        index.columnNames ~= pi.columnName;
+        setUniqueName(index, property, columnName);
+        index.columnNames ~= columnName;
         addIndex(index);
     }
-    void addForeignKey(string thisTable, const EntityInfo otherEntity, string columnName, string uniqueIndex) {
-        IndexInfo index = new IndexInfo(this, uniqueIndex is null ? IndexType.ForeignKey : IndexType.UniqueForeignKey);
+    void addForeignKey(string thisTable, const EntityInfo otherEntity, string columnName, const PropertyInfo uniqueProperty) {
+        IndexInfo index = new IndexInfo(this, uniqueProperty is null ? IndexType.ForeignKey : IndexType.UniqueForeignKey);
+        if (uniqueProperty !is null)
+            setUniqueName(index, uniqueProperty, columnName);
         index.indexName = thisTable ~ "_" ~ columnName ~ "_index";
         index.columnNames ~= columnName;
         index.referencedTable = otherEntity.tableName;
         index.referencedColumnNames ~= otherEntity.getKeyProperty().columnName;
         addIndex(index);
-    }
-    void addForeignKey(const PropertyInfo pi) {
-        assert(pi.columnName !is null);
-        assert(pi.manyToOne || pi.oneToOne);
-        addForeignKey(pi.entity.tableName, pi.referencedEntity, pi.columnName, pi.uniqueIndex);
     }
     private void addIndex(IndexInfo index) {
         // TODO: check duplicates
@@ -4305,12 +4428,18 @@ class TableInfo {
     }
     void addColumn(ColumnInfo column) {
         // Perform no logic if the column already exists, e.g. a @ManyToOne relationship using a key which is part of an @EmbeddedId.
-        if (column.columnName in columnNameMap) return;
+        if (column.columnName in columnNameMap) {
+            if (column.property !is null && !column.property.simple && column.property.uniqueIndex !is null)
+                addUniqueColumnIndex(column.property, column.columnName);
+            return;
+        }
 
         columns ~= column;
         columnNameMap[column.columnName] = column;
         if (column.property !is null && (column.property.manyToOne || column.property.oneToOne)) {
-            addForeignKey(column.property);
+            // the names of this table: a relation of an embedded object has a column prefix here
+            addForeignKey(tableName, column.property.referencedEntity, column.columnName,
+                column.property.uniqueIndex is null ? null : column.property);
         }
     }
     /// Whether the table gets a PRIMARY KEY clause with the columns of its `@EmbeddedId`. Not when one is nullable:
@@ -4434,13 +4563,21 @@ enum IndexType {
 class IndexInfo {
     TableInfo table;
     IndexType type;
-    string indexName;
+    string indexName; /// for a foreign key, the name of its constraint
+    string uniqueIndexName; /// for `UniqueForeignKey`, the name of the unique index
+    private bool chosenName; // the name of the unique index isn't just the one in the annotation
     string[] columnNames;
     string referencedTable;
     string[] referencedColumnNames;
     this(TableInfo table, IndexType type) {
         this.table = table;
         this.type = type;
+    }
+    private bool isUnique() const {
+        return type == IndexType.Unique || type == IndexType.UniqueForeignKey;
+    }
+    private ref string uniqueName() {
+        return type == IndexType.Unique ? indexName : uniqueIndexName;
     }
     // Statements the dialect returns as null are not supported by the database and are left out.
     string[] getDropIndexSQL() {
@@ -4457,7 +4594,8 @@ class IndexInfo {
                 if (type == IndexType.ForeignKey && table.hasEmbeddedPrimaryKey()
                         && columnNames[0] == table.embeddedKeyColumns[0])
                     return [dropForeignKey];
-                return withoutNulls([dropForeignKey, table.schema.dialect.getDropIndexSQL(table.tableName, indexName)]);
+                return withoutNulls([dropForeignKey, table.schema.dialect.getDropIndexSQL(table.tableName,
+                        type == IndexType.UniqueForeignKey ? uniqueIndexName : indexName)]);
         }
     }
     string[] getCreateIndexSQL() {
@@ -4469,9 +4607,18 @@ class IndexInfo {
             case IndexType.ForeignKey:
                 return withoutNulls([table.schema.dialect.getForeignKeySQL(table.tableName, indexName, columnNames, referencedTable, referencedColumnNames)]);
             case IndexType.UniqueForeignKey:
-                return withoutNulls([table.schema.dialect.getUniqueIndexSQL(table.tableName, indexName, columnNames),
+                return withoutNulls([table.schema.dialect.getUniqueIndexSQL(table.tableName, uniqueIndexName, columnNames),
                         table.schema.dialect.getForeignKeySQL(table.tableName, indexName, columnNames, referencedTable, referencedColumnNames)]);
         }
+    }
+    /// The statement for the unique index, or for the foreign key, if this is or has one.
+    private string[] getCreateUniqueIndexSQL() {
+        return isUnique ? withoutNulls([table.schema.dialect.getUniqueIndexSQL(table.tableName, uniqueName, columnNames)]) : null;
+    }
+    /// ditto
+    private string[] getCreateForeignKeySQL() {
+        return referencedTable is null ? null : withoutNulls([table.schema.dialect.getForeignKeySQL(table.tableName,
+                indexName, columnNames, referencedTable, referencedColumnNames)]);
     }
     private static string[] withoutNulls(string[] statements) {
         string[] res;

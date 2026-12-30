@@ -21,6 +21,7 @@ import relationkeytest : RelationKeyTest;
 import relationcycletest : RelationCycleTest;
 import cancelquerytest : CancelQueryTest;
 import tableexiststest : TableExistsTest;
+import uniquekeytest : UniqueKeyTest;
 
 void enableTraceLogging() {
     static if (__traits(compiles, (){ import std.logger; })) {
@@ -101,6 +102,11 @@ int main(string[] args) {
   TableExistsTest test9 = new TableExistsTest();
   test9.setConnectionParams(par);
   runTests(test9);
+
+  // @UniqueKey creates unique indexes (#37)
+  UniqueKeyTest test12 = new UniqueKeyTest();
+  test12.setConnectionParams(par);
+  runTests(test12);
 
   // TODO: Some tests that run after this have errors, find out why.
   TransactionTest test5 = new TransactionTest();
