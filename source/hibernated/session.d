@@ -1566,6 +1566,12 @@ class SessionImpl : Session {
         }
     }
 
+    /// The insert of an object whose key the caller has set.
+    private string insertWithKeySQL(Object obj, const EntityInfo info) {
+        string query = metaData.generateInsertAllFieldsForEntity(obj, dialect, info);
+        return info.getKeyProperty().generated ? dialect.getInsertWithKeySQL(query, info) : query;
+    }
+
     /// Persist the given transient instance, first assigning a generated identifier if not assigned; returns generated value
     override Variant save(Object obj) {
         auto info = metaData.findEntityForObject(obj);
@@ -1609,7 +1615,7 @@ class SessionImpl : Session {
             }
         } else {
             generateNonKeyValues(obj, info);
-			string query = metaData.generateInsertAllFieldsForEntity(obj, dialect, info);
+			string query = insertWithKeySQL(obj, info);
 			PreparedStatement stmt = prepareStatement(query);
 			scope(exit) closeStatement(stmt);
 			metaData.writeAllColumns(obj, stmt, 1);
@@ -1628,7 +1634,7 @@ class SessionImpl : Session {
         enforceHelper!TransientObjectException(info.isKeySet(obj), "Cannot persist entity w/o key assigned");
         enforceEmbeddedKeyComplete(info, obj);
         generateNonKeyValues(obj, info);
-		string query = metaData.generateInsertAllFieldsForEntity(obj, dialect, info);
+		string query = insertWithKeySQL(obj, info);
 		PreparedStatement stmt = prepareStatement(query);
 		scope(exit) closeStatement(stmt);
 		metaData.writeAllColumns(obj, stmt, 1);

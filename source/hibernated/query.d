@@ -1181,6 +1181,7 @@ class QueryParser {
 			return;
 		res.appendSpace();
 		res.appendSQL("ORDER BY ");
+		res._ordered = true;
 		bool first = true;
 		// individual fields specified
 		foreach(a; orderByClause) {
@@ -1767,6 +1768,7 @@ class ParsedQuery {
 	private string _hql;
 	private string _sql;
 	private size_t _endOfRows; // the length of the SQL before the dialect's settings
+	private bool _ordered; // there is an ORDER BY
 	private int[][string]params; // contains 1-based indexes of ? ? ? placeholders in SQL for param by name
 	private PropertyInfo[int] enumProperties; // for the params (by index) that are compared with an enum property
 	private int paramIndex = 1;
@@ -1816,9 +1818,9 @@ class ParsedQuery {
 	private void markEndOfRows() {
 		_endOfRows = _sql.length;
 	}
-	/// The SQL for a part of the rows: see `Dialect.getLimitSQL`.
+	/// The SQL for a part of the rows: see `Dialect.getPagingSQL`.
 	string limitedSql(Dialect dialect, int firstResult, int maxResults) {
-		immutable limit = dialect.getLimitSQL(firstResult, maxResults);
+		immutable limit = dialect.getPagingSQL(firstResult, maxResults, _ordered);
 		if (limit.length == 0)
 			return _sql;
 		string rows = _sql[0 .. _endOfRows], settings = _sql[_endOfRows .. $];

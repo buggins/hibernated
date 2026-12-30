@@ -77,6 +77,14 @@ abstract class Dialect {
     string getUniqueIndexSQL(string tableName, string indexName, string[] columnNames) {
         return "CREATE UNIQUE INDEX " ~ quoteIfNeeded(indexName) ~ " ON " ~ quoteIfNeeded(tableName) ~ createFieldListSQL(columnNames);
     }
+    /// Like `getUniqueIndexSQL`, for a unique index of which some columns can be NULL. The index must accept several
+    /// rows with NULL there, as `UniqueKey` promises. By default the same index as for other columns: most databases
+    /// count NULLs as different. Override it for those that don't.
+    /// Params:
+    ///   nullableColumnNames = those of `columnNames` that can be NULL; at least one
+    string getNullableUniqueIndexSQL(string tableName, string indexName, string[] columnNames, string[] nullableColumnNames) {
+        return getUniqueIndexSQL(tableName, indexName, columnNames);
+    }
     /// Statements for indexes and foreign keys may return null when the database does not support them;
     /// they are then left out of the schema.
     string getForeignKeySQL(string tableName, string indexName, string[] columnNames, string referencedTableName, string[] referencedFieldNames) {
@@ -124,6 +132,16 @@ abstract class Dialect {
         return query;
     }
 
+    /// Makes `query`, the INSERT of an entity whose `@Generated` key is already set, store that key instead of a generated
+    /// one. By default the same query: most databases accept a value for such a column. The parameters of the result
+    /// must be those of `query`, in the same order.
+    ///
+    /// Only for the entity's own `@Id`. Values for other `@Generated` columns, such as a part of an `@EmbeddedId`, are
+    /// inserted without this hook: a dialect must define those columns so that they accept values.
+    string getInsertWithKeySQL(string query, const EntityInfo entity) {
+        return query;
+    }
+
     /**
      * Text appended to CREATE TABLE statements, e.g. a table engine. Empty by default.
      * Params:
@@ -166,6 +184,17 @@ abstract class Dialect {
         if (firstResult > 0)
             res ~= (res.length > 0 ? " " : "") ~ "OFFSET " ~ firstResult.to!string;
         return res;
+    }
+
+    /// The text that limits the rows of a SELECT generated from HQL, or an empty string: it is appended where
+    /// `getLimitSQL` describes, which gives it by default. Override this one if the database needs to know whether the
+    /// query has an ORDER BY, for example because its clause is only valid after one.
+    /// Params:
+    ///   firstResult = the number of rows to skip
+    ///   maxResults = the number of rows to return at most, or a negative number for no limit
+    ///   ordered = whether the query ends with ORDER BY
+    string getPagingSQL(int firstResult, int maxResults, bool ordered) {
+        return getLimitSQL(firstResult, maxResults);
     }
 
     /// Whether the database supports transactions. When false, beginning a transaction throws.

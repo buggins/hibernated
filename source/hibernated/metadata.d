@@ -4862,13 +4862,13 @@ class IndexInfo {
     string[] getCreateIndexSQL() {
         final switch(type) {
             case IndexType.Unique:
-                return withoutNulls([table.schema.dialect.getUniqueIndexSQL(table.tableName, indexName, columnNames)]);
+                return withoutNulls([getUniqueIndexSQL()]);
             case IndexType.Index:
                 return withoutNulls([table.schema.dialect.getIndexSQL(table.tableName, indexName, columnNames)]);
             case IndexType.ForeignKey:
                 return withoutNulls([table.schema.dialect.getForeignKeySQL(table.tableName, indexName, columnNames, referencedTable, referencedColumnNames)]);
             case IndexType.UniqueForeignKey:
-                return withoutNulls([table.schema.dialect.getUniqueIndexSQL(table.tableName, uniqueIndexName, columnNames),
+                return withoutNulls([getUniqueIndexSQL(),
                         table.schema.dialect.getForeignKeySQL(table.tableName, indexName, columnNames, referencedTable, referencedColumnNames)]);
         }
     }
@@ -4876,7 +4876,16 @@ class IndexInfo {
     private string[] getCreateOwnIndexSQL() {
         if (type == IndexType.Index)
             return getCreateIndexSQL();
-        return hasOwnIndex ? withoutNulls([table.schema.dialect.getUniqueIndexSQL(table.tableName, ownName, columnNames)]) : null;
+        return hasOwnIndex ? withoutNulls([getUniqueIndexSQL()]) : null;
+    }
+    private string getUniqueIndexSQL() {
+        string[] nullable;
+        foreach (name; columnNames)
+            if (table[name].nullable)
+                nullable ~= name;
+        return nullable.length > 0
+            ? table.schema.dialect.getNullableUniqueIndexSQL(table.tableName, ownName, columnNames, nullable)
+            : table.schema.dialect.getUniqueIndexSQL(table.tableName, ownName, columnNames);
     }
     /// ditto
     private string[] getCreateForeignKeySQL() {
