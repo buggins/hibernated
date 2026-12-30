@@ -404,7 +404,50 @@ abstract class Query
         return timeout;
     }
 
+    /**
+     * Skips the first rows of the result, for paging with `setMaxResults`, as in Hibernate (#54). 0, the default, skips
+     * none.
+     *
+     * Both limit the rows that the database returns (`LIMIT` and `OFFSET`), for all methods that run the query. Without an
+     * `ORDER BY` that puts every row in a definite place, e.g. one that ends with the key, the database may return the same row
+     * on two pages. In a query that joins a collection, an object has one row for each of its members that match.
+     *
+     * Throws: `QueryException` if `firstResult` is negative.
+     */
+    Query setFirstResult(int firstResult) {
+        enforceHelper!QueryException(firstResult >= 0, "The first result must not be negative: " ~ to!string(firstResult));
+        this.firstResult = firstResult;
+        return this;
+    }
+
+    /// The number of rows to skip, set by `setFirstResult`; 0 if none.
+    int getFirstResult() {
+        return firstResult;
+    }
+
+    /**
+     * Limits the number of rows in the result, after those that `setFirstResult` skips. 0 returns none. The objects that
+     * the rows refer to are loaded completely, with their collections.
+     *
+     * A row without an object counts too: in a query that selects the optional side of a `LEFT JOIN`, a page can have
+     * fewer objects than `maxResults`, or none, although more rows follow.
+     *
+     * Throws: `QueryException` if `maxResults` is negative.
+     */
+    Query setMaxResults(int maxResults) {
+        enforceHelper!QueryException(maxResults >= 0, "The number of results must not be negative: " ~ to!string(maxResults));
+        this.maxResults = maxResults;
+        return this;
+    }
+
+    /// The largest number of rows, set by `setMaxResults`; -1 if there is no limit.
+    int getMaxResults() {
+        return maxResults;
+    }
+
     protected int timeout; // seconds; 0 keeps the connection's setting (#141)
+    protected int firstResult;
+    protected int maxResults = -1; // no limit
 }
 
 
@@ -1958,7 +2001,7 @@ class QueryImpl : Query
 
 	/// Prepares the query's SQL, with the query timeout, as the statement `Session.cancelQuery()` cancels.
 	private PreparedStatement prepare() {
-		return prepare(query.sql);
+		return prepare(query.limitedSql(sess.dialect, firstResult, maxResults));
 	}
 
 	/// ditto, for another statement that belongs to the query
@@ -2427,7 +2470,7 @@ class QueryImpl : Query
     /// Reads the rows of the query as objects. Their relations are added to `loadMap`, for `loadRelations`: the statement
     /// is closed by then.
     private Object[] readObjects(Object placeFirstObjectHere, PropertyLoadMap loadMap) {
-        trace("SQL: " ~ query.sql);
+        trace("SQL: " ~ query.limitedSql(sess.dialect, firstResult, maxResults));
         assert(query.select !is null && query.select.length > 0);
         PreparedStatement stmt = prepare();
         scope(exit) sess.closeStatement(stmt);

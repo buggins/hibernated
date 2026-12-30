@@ -1202,6 +1202,7 @@ class QueryParser {
 		addFromSQL(dialect, res);
 		addWhereSQL(dialect, res);
 		addOrderBySQL(dialect, res);
+		res.markEndOfRows();
 		string suffix = dialect.getQuerySuffix();
 		if (suffix.length) {
 			res.appendSpace();
@@ -1765,6 +1766,7 @@ class ParameterValues {
 class ParsedQuery {
 	private string _hql;
 	private string _sql;
+	private size_t _endOfRows; // the length of the SQL before the dialect's settings
 	private int[][string]params; // contains 1-based indexes of ? ? ? placeholders in SQL for param by name
 	private PropertyInfo[int] enumProperties; // for the params (by index) that are compared with an enum property
 	private int paramIndex = 1;
@@ -1809,6 +1811,18 @@ class ParsedQuery {
 	}
 	void appendSQL(string sql) {
 		_sql ~= sql;
+	}
+	/// The SQL so far selects the rows; what follows are the dialect's settings.
+	private void markEndOfRows() {
+		_endOfRows = _sql.length;
+	}
+	/// The SQL for a part of the rows: see `Dialect.getLimitSQL`.
+	string limitedSql(Dialect dialect, int firstResult, int maxResults) {
+		immutable limit = dialect.getLimitSQL(firstResult, maxResults);
+		if (limit.length == 0)
+			return _sql;
+		string rows = _sql[0 .. _endOfRows], settings = _sql[_endOfRows .. $];
+		return rows.stripRight ~ " " ~ limit ~ (settings.length > 0 ? " " ~ settings.stripLeft : "");
 	}
 	void appendSpace() {
 		if (_sql.length > 0 && _sql[$ - 1] != ' ')

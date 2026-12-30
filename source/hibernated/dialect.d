@@ -158,6 +158,16 @@ abstract class Dialect {
         return "";
     }
 
+    /// The clause that skips the first `firstResult` rows of a SELECT and returns at most `maxResults` of the others, all
+    /// of them if it is negative (#54). It follows ORDER BY, and `getQuerySuffix` comes after it.
+    string getLimitSQL(int firstResult, int maxResults) {
+        import std.conv : to;
+        string res = maxResults < 0 ? "" : "LIMIT " ~ maxResults.to!string;
+        if (firstResult > 0)
+            res ~= (res.length > 0 ? " " : "") ~ "OFFSET " ~ firstResult.to!string;
+        return res;
+    }
+
     /// Whether the database supports transactions. When false, beginning a transaction throws.
     bool supportsTransactions() {
         return true;

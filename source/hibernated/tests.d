@@ -4428,3 +4428,28 @@ unittest {
     static assert(__traits(compiles, getEntityDef!EnumEntity()));
     static assert(!__traits(compiles, getEntityDef!EnumeratedInt()));
 }
+
+// The clause for a part of the rows, before the dialect's settings (#54)
+unittest {
+    import hibernated.dialects.clickhousedialect : ClickHouseDialect;
+    import hibernated.query : QueryParser;
+    import std.algorithm : endsWith;
+
+    EntityMetaData schema = new SchemaInfoImpl!(EnumEntity);
+    string sql(Dialect dialect, int first, int max) {
+        auto query = new QueryParser(schema, "SELECT e.id FROM EnumEntity AS e ORDER BY e.id").makeSQL(dialect);
+        immutable res = query.limitedSql(dialect, first, max);
+        import std.string : indexOf;
+        return res[res.indexOf("ORDER BY") .. $];
+    }
+    assert(sql(new PGSQLDialect(), 0, -1) == "ORDER BY _t1.id");
+    assert(sql(new PGSQLDialect(), 0, 0) == "ORDER BY _t1.id LIMIT 0");
+    assert(sql(new PGSQLDialect(), 5, 10) == "ORDER BY _t1.id LIMIT 10 OFFSET 5");
+    assert(sql(new PGSQLDialect(), 5, -1) == "ORDER BY _t1.id OFFSET 5");
+    assert(sql(new MySQLDialect(), 5, -1) == "ORDER BY _t1.id LIMIT 18446744073709551615 OFFSET 5");
+    assert(sql(new SQLiteDialect(), 5, -1) == "ORDER BY _t1.id LIMIT -1 OFFSET 5");
+    assert(sql(new ClickHouseDialect(), 5, 10) == "ORDER BY _t1.id LIMIT 10 OFFSET 5 SETTINGS join_use_nulls = 1");
+    auto query = new QueryParser(schema, "FROM EnumEntity WHERE text IS NULL").makeSQL(new ClickHouseDialect());
+    immutable limited = query.limitedSql(new ClickHouseDialect(), 0, 1);
+    assert(limited.endsWith("IS NULL LIMIT 1 SETTINGS join_use_nulls = 1"), limited);
+}

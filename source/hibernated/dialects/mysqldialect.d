@@ -121,6 +121,13 @@ string[] MYSQL_RESERVED_WORDS =
 ];
 
 class MySQLDialect : Dialect {
+    /// There is no OFFSET without a LIMIT.
+    override string getLimitSQL(int firstResult, int maxResults) {
+        if (firstResult > 0 && maxResults < 0)
+            return "LIMIT 18446744073709551615 " ~ super.getLimitSQL(firstResult, maxResults);
+        return super.getLimitSQL(firstResult, maxResults);
+    }
+
     ///The character specific to this dialect used to close a quoted identifier.
     override char closeQuote() const { return '`'; }
     ///The character specific to this dialect used to begin a quoted identifier.

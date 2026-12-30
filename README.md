@@ -81,6 +81,19 @@ When a query returns an object that the session already knows, it's the same obj
 
 `refresh` reads an object with its relations again and discards the changes that aren't saved.
 
+## Paging:
+
+`setFirstResult` and `setMaxResults` read a part of a result:
+
+```D
+User[] page = sess.createQuery("FROM User ORDER BY name, id")
+    .setFirstResult(40).setMaxResults(20).list!User();
+```
+
+They count rows of the database. Order by something unique, such as the key, or a row can be on two pages. In a query that
+joins a collection, an object has one row for each of its members that match. In a query that selects the optional side of a
+`LEFT JOIN`, rows without an object count too, so a short or empty page isn't always the last one.
+
 ## Enums:
 
 An enum property is mapped when it has `@Enumerated` or `@Column`:

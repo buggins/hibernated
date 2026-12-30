@@ -23,6 +23,7 @@ import cancelquerytest : CancelQueryTest;
 import tableexiststest : TableExistsTest;
 import uniquekeytest : UniqueKeyTest;
 import enumtest : EnumTest;
+import pagingtest : PagingTest;
 
 void enableTraceLogging() {
     static if (__traits(compiles, (){ import std.logger; })) {
@@ -113,6 +114,11 @@ int main(string[] args) {
   EnumTest test13 = new EnumTest();
   test13.setConnectionParams(par);
   runTests(test13);
+
+  // Query.setFirstResult and setMaxResults (#54)
+  PagingTest test14 = new PagingTest();
+  test14.setConnectionParams(par);
+  runTests(test14);
 
   // TODO: Some tests that run after this have errors, find out why.
   TransactionTest test5 = new TransactionTest();
