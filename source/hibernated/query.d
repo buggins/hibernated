@@ -890,6 +890,7 @@ class QueryParser {
                 first = false;
             
             res.appendSQL(tableName ~ "." ~ dialect.quoteIfNeeded(fieldName));
+            res.addColumn(f);
             colCount++;
         }
         return colCount;
@@ -927,6 +928,7 @@ class QueryParser {
 				} else
 					first = false;
 				res.appendSQL(tableName ~ "." ~ dialect.quoteIfNeeded(fieldName));
+				res.addColumn(a.prop);
 				colCount++;
 			}
 		}
@@ -1741,25 +1743,35 @@ private bool isEnumColumn(const PropertyInfo property) {
 
 /// Internal: an enum value given for a query parameter. How it is stored depends on the property it's compared with.
 final class EnumParameter {
-	private Variant value;
 	private Variant number; // empty if the base type is no integer
 	private string name; // null if no member has this value
 	private TypeInfo enumType;
 	this(E)(E value) if (is(E == enum)) {
-		this.value = value;
 		static if (isIntegral!(OriginalType!E))
 			number = cast(Unqual!(OriginalType!E)) value;
 		name = enumMemberName!(Unqual!E)(value);
 		enumType = typeid(Unqual!E);
 	}
-	/// The value to compare with `property`'s column. Without an enum property it is the value itself.
-	private Variant columnValue(string parameter, PropertyInfo property) {
-		if (property is null)
+	/// The same for a parameter that was given as a `Variant`, e.g. the value of a row: an enum in it is converted.
+	private static Variant columnValue(string parameter, Variant value, PropertyInfo property) {
+		if (cast(TypeInfo_Enum) value.type is null)
 			return value;
+		checkType(parameter, value.type, property);
+		return property.enumColumnValue(value);
+	}
+	private static void checkType(string parameter, TypeInfo enumType, PropertyInfo property) {
+		// how the other side stores it isn't known, and some drivers would send the name (#235)
+		enforceHelper!QueryParameterException(property !is null, "Parameter " ~ parameter ~ ": " ~ enumType.toString
+			~ " isn't compared with an enum property; give its number (a cast) or its name (to!string)");
 		auto byName = cast(EnumNameType) property.columnType;
 		TypeInfo expected = byName !is null ? byName.enumType : (cast(EnumValueType) property.columnType).enumType;
 		enforceHelper!QueryParameterException(enumType == expected, "Parameter " ~ parameter ~ ": " ~ enumType.toString
 			~ " given for the property " ~ property.propertyName ~ ", which is a " ~ expected.toString);
+	}
+	/// The value to compare with `property`'s column.
+	private Variant columnValue(string parameter, PropertyInfo property) {
+		checkType(parameter, enumType, property);
+		auto byName = cast(EnumNameType) property.columnType;
 		enforceHelper!QueryParameterException(byName is null || name !is null, "Parameter " ~ parameter
 			~ ": the value is none of the members of " ~ enumType.toString ~ ", which " ~ property.propertyName ~ " stores by name");
 		return byName !is null ? Variant(name) : number;
@@ -1798,8 +1810,11 @@ class ParameterValues {
 		foreach(key, indexes; params) {
 			Variant value = values[key];
 			EnumParameter* enumValue = value.peek!EnumParameter;
-			foreach(i; indexes)
-				ds.setVariant(i, enumValue is null ? value : (*enumValue).columnValue(key, enumProperties.get(i, null)));
+			foreach(i; indexes) {
+				PropertyInfo property = enumProperties.get(i, null);
+				ds.setVariant(i, enumValue is null ? EnumParameter.columnValue(key, value, property)
+					: (*enumValue).columnValue(key, property));
+			}
 		}
 	}
 }
@@ -1816,6 +1831,7 @@ class ParsedQuery {
     private SelectClauseItem[] _select;
     private EntityInfo _entity;
 	private int _colCount = 0;
+	private PropertyInfo[] _columns; // the property of each selected column
 	this(string hql) {
 		_hql = hql;
 	}
@@ -1835,6 +1851,9 @@ class ParsedQuery {
         _select = items; 
     }
     void setColCount(int cnt) { _colCount = cnt; }
+    /// The property of each selected column.
+    @property const(PropertyInfo)[] columns() const { return _columns; }
+    package void addColumn(PropertyInfo property) { _columns ~= property; }
 	void addParam(string paramName, PropertyInfo enumProperty = null) {
 		if (enumProperty !is null)
 			enumProperties[paramIndex] = enumProperty;

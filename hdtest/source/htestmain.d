@@ -24,6 +24,7 @@ import tableexiststest : TableExistsTest;
 import uniquekeytest : UniqueKeyTest;
 import enumtest : EnumTest;
 import pagingtest : PagingTest;
+import rowtypestest : RowTypesTest;
 version (USE_MSSQL) import sqlservertest : SQLServerTest;
 version (USE_ORACLE) import oracletest : OracleTest;
 
@@ -121,6 +122,11 @@ int main(string[] args) {
   PagingTest test14 = new PagingTest();
   test14.setConnectionParams(par);
   runTests(test14);
+
+  // The types of the values in rows (#235)
+  RowTypesTest test17 = new RowTypesTest();
+  test17.setConnectionParams(par);
+  runTests(test17);
 
   // Types, IDENTITY keys, literals and paging on SQL Server
   version (USE_MSSQL) {
