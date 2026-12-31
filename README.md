@@ -7,7 +7,7 @@ HibernateD is ORM for D language (similar to Hibernate)
 
 The project is hosted on [github](https://github.com/buggins/hibernated) with documentation available on the [wiki](https://github.com/buggins/hibernated/wiki).
 
-Uses [DDBC](https://github.com/buggins/ddbc) as an abstraction layer for the underlying database. DDBC currently supports SQLite, MySQL, Postgres, SQL Server, and potentially Oracle.
+Uses [DDBC](https://github.com/buggins/ddbc) as an abstraction layer for the underlying database. DDBC currently supports SQLite, MySQL, Postgres, ClickHouse, SQL Server and Oracle.
 
 ## SQL dialects supported by Hibernated
 
@@ -17,11 +17,9 @@ Currently hiberanted supports:
  - MySQL (tests are run against mysql v5.7)
  - Postgres
  - ClickHouse 23.8 or later (configuration `ClickHouse`)
+ - SQL Server 2017 or later (configuration `MSSQL`; tests are run against SQL Server 2022)
 
-But since the underlying DDBC library now has ODBC support some work is underway to also add
-
- - SQL Server (2017 & 2019)
- - Oracle (due to the size of the docker image for Oracle this may not be tested during CI)
+There is no dialect for Oracle yet, although DDBC has a driver for it.
 
 ### SQLite
 
@@ -59,6 +57,20 @@ ClickHouse is an analytics database. The `ClickHouseDialect` maps entities onto 
    that range are rejected. `TimeOfDay` properties are stored as text (`hh:mm:ss`), since ClickHouse 23.8 has
    no time-of-day type.
  - HQL queries run with `join_use_nulls = 1`, so that a `LEFT JOIN` without a match gives NULL, as in SQL.
+
+### SQL Server
+
+The `MSSQL` configuration uses DDBC's native driver, so no ODBC driver is needed. What differs from the other databases:
+
+ - Strings are `NVARCHAR(n)`: 255 characters without a length in `@Column`; a longer text is an error. A length above 4000
+   gives `NVARCHAR(MAX)`, which can't be a key or have an index.
+ - Keys are limited to 1700 bytes, two for each character. An `@EmbeddedId` that can be longer gets no primary key.
+ - With the default collation, comparing strings ignores case, in queries as well as in keys and unique indexes.
+ - In a `LIKE` pattern, `[` starts a set of characters; write `[[]` for the character itself.
+ - Naming the same property twice in `ORDER BY` is an error.
+ - Only `ubyte` has an unsigned type. `ushort`, `uint` and `ulong` are stored as `INT`, `BIGINT` and `DECIMAL(20, 0)`.
+ - `listRows` and `uniqueRow` give the driver's types: a `Decimal` for a `ulong` property, a `SysTime` for a `DateTime` and
+   a `Duration` for a `TimeOfDay`. Objects have the types of their properties.
 
 ## Collections:
 

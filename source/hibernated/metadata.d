@@ -2672,7 +2672,11 @@ string getColumnTypeDatasetWriteCode(T, string m)() {
     else
         immutable string readCode = getPropertyReadCode!(T,m)();
     immutable string setDataCode = DatasetWriteCode[getPropertyMemberType!(T,m)()];
-    return "if (" ~ isNullCode ~ ") r.setNull(index); else " ~ substituteParam(setDataCode, readCode);
+    // SQL Server converts a NULL without a type to any column type but a binary one
+    enum type = getPropertyMemberType!(T,m)();
+    immutable string setNullCode = type == PropertyMemberType.BYTE_ARRAY_TYPE || type == PropertyMemberType.UBYTE_ARRAY_TYPE
+        ? "r.setNull(index, SqlType.BLOB);" : "r.setNull(index);";
+    return "if (" ~ isNullCode ~ ") " ~ setNullCode ~ " else " ~ substituteParam(setDataCode, readCode);
 }
 
 string getEmbeddedPropertyVariantWriteCode(T, string m, string className)() {
@@ -4563,7 +4567,9 @@ class TableInfo {
         addColumn(c1);
         addColumn(c2);
         string reverseIndex = schema.dialect.getUniqueIndexItemSQL(tableName ~ "_reverse_index", [c2.columnName, c1.columnName]);
-        pkDef = "PRIMARY KEY (" ~ schema.dialect.quoteIfNeeded(c1.columnName) ~ ", " ~ schema.dialect.quoteIfNeeded(c2.columnName) ~ ")" ~
+        const e1 = c1.columnName == joinTable.column1 ? entity : entity2;
+        const e2 = c1.columnName == joinTable.column1 ? entity2 : entity;
+        pkDef = schema.dialect.getPrimaryKeySQL([c1.columnName, c2.columnName], [e1.getKeyProperty(), e2.getKeyProperty()]) ~
             (reverseIndex.length ? ", " ~ reverseIndex : "");
         addForeignKey(tableName, entity, joinTable.column1, null);
         addForeignKey(tableName, entity2, joinTable.column2, null);
@@ -4702,15 +4708,21 @@ class TableInfo {
     private bool hasEmbeddedPrimaryKey() {
         if (embeddedKeyColumns.length == 0)
             return false;
-        const(PropertyInfo)[] typeProperties;
-        foreach (name; embeddedKeyColumns) {
-            const property = columnNameMap[name].property;
+        foreach (name; embeddedKeyColumns)
             if (columnNameMap[name].nullable)
                 return false;
+        return schema.dialect.embeddedIdPrimaryKey(embeddedKeyProperties());
+    }
+
+    /// For each column of the `@EmbeddedId`, the property its type comes from.
+    private const(PropertyInfo)[] embeddedKeyProperties() {
+        const(PropertyInfo)[] res;
+        foreach (name; embeddedKeyColumns) {
+            const property = columnNameMap[name].property;
             // a relation's column has the type of the related entity's key
-            typeProperties ~= property.manyToOne || property.oneToOne ? property.referencedEntity.getKeyProperty() : property;
+            res ~= property.manyToOne || property.oneToOne ? property.referencedEntity.getKeyProperty() : property;
         }
-        return schema.dialect.embeddedIdPrimaryKey(typeProperties);
+        return res;
     }
 
     string getCreateTableSQL() {
@@ -4723,7 +4735,7 @@ class TableInfo {
         if (pkDef !is null)
             res ~= ", " ~ pkDef;
         if (hasEmbeddedPrimaryKey())
-            res ~= ", PRIMARY KEY " ~ schema.dialect.createFieldListSQL(embeddedKeyColumns);
+            res ~= ", " ~ schema.dialect.getPrimaryKeySQL(embeddedKeyColumns, embeddedKeyProperties());
         return "CREATE TABLE " ~ schema.dialect.quoteIfNeeded(tableName) ~ " (" ~ res ~ ")"
             ~ schema.dialect.getCreateTableSuffix(embeddedKeyColumns);
     }

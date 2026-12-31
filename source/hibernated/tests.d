@@ -4710,3 +4710,83 @@ unittest {
         assert(dialect.log == ["HookRow", "HookRow"]);
     }
 }
+
+version (unittest) {
+    @Entity @Table("ms_types") static class MsTypes {
+        @Id @Generated uint id;
+        byte b;
+        ubyte ub;
+        ulong ul;
+        string text;
+        @Column("code", 4000) string code;
+        @Column("note", 4001) string note;
+        @UniqueKey @Null string mail;
+        @Generated int counter;
+        bool user;
+        @Null ubyte[] data;
+        DateTime at;
+    }
+}
+
+// The SQL for SQL Server (#66)
+unittest {
+    import hibernated.dialects.sqlserverdialect : SQLServerDialect;
+
+    EntityMetaData schema = new SchemaInfoImpl!(MsTypes);
+    DBInfo db = new DBInfo(new SQLServerDialect(), schema);
+    assert(db.getCreateTableSQL() == ["CREATE TABLE ms_types (id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY, "
+        ~ "b SMALLINT NOT NULL, ub TINYINT NOT NULL, ul DECIMAL(20, 0) NOT NULL, text NVARCHAR(255) NOT NULL, "
+        ~ "code NVARCHAR(4000) NOT NULL, note NVARCHAR(MAX) NOT NULL, mail NVARCHAR(255) NULL, "
+        ~ `counter INT NOT NULL DEFAULT 0, "user" BIT NOT NULL, data VARBINARY(MAX) NULL, at DATETIME2 NOT NULL)`],
+        db.getCreateTableSQL()[0]);
+    assert(db.getCreateIndexSQL() == ["CREATE UNIQUE INDEX ms_types_mail_index ON ms_types(mail) WHERE mail IS NOT NULL"]);
+    auto dialect = new SQLServerDialect();
+    assert(dialect.getInsertWithKeySQL("INSERT ...", schema.findEntity("MsTypes")) == "SET IDENTITY_INSERT ms_types ON; INSERT ...");
+}
+
+version (unittest) {
+    @Embeddable static class MsPairKey {
+        string country;
+        string code;
+    }
+    @Entity @Table("ms_pair") static class MsPair {
+        @EmbeddedId MsPairKey id;
+        bool active;
+        bool hidden;
+    }
+    @Entity @Table("ms_left") static class MsLeft {
+        @Id string id;
+        @ManyToMany LazyCollection!MsRight rights;
+    }
+    @Entity @Table("ms_right") static class MsRight {
+        @Id @Column("id", 600) string id;
+        @ManyToMany LazyCollection!MsLeft lefts;
+    }
+}
+
+// Long keys, and boolean properties as conditions: only SQL Server needs something else (#66)
+unittest {
+    import hibernated.dialects.sqlserverdialect : SQLServerDialect;
+    import hibernated.query : QueryParser;
+    import std.algorithm : canFind, endsWith;
+
+    EntityMetaData schema = new SchemaInfoImpl!(MsPairKey, MsPair, MsLeft, MsRight);
+    string create(Dialect dialect, string table) {
+        return new DBInfo(dialect, schema)[table].getCreateTableSQL();
+    }
+    assert(create(new SQLServerDialect(), "ms_pair").endsWith(", PRIMARY KEY NONCLUSTERED (country, code))"));
+    assert(create(new PGSQLDialect(), "ms_pair").endsWith(", PRIMARY KEY (country, code))"));
+    assert(create(new SQLServerDialect(), "ms_right").canFind("id NVARCHAR(600) NOT NULL PRIMARY KEY NONCLUSTERED"));
+    assert(create(new SQLServerDialect(), "ms_left").endsWith("id NVARCHAR(255) NOT NULL PRIMARY KEY)"));
+    string where(Dialect dialect, string condition) {
+        import std.string : indexOf;
+        const sql = new QueryParser(schema, "FROM MsPair WHERE " ~ condition).makeSQL(dialect).sql;
+        return sql[sql.indexOf("WHERE ") + 6 .. $];
+    }
+    foreach (condition; ["active", "NOT active", "(active)", "active AND NOT hidden", "active = hidden", "active IS NULL"]) {
+        assert(!where(new PGSQLDialect(), condition).canFind("= 1"), condition);
+        assert(where(new SQLServerDialect(), condition).canFind("= 1") == !(condition.canFind("=") || condition.canFind("IS")),
+            where(new SQLServerDialect(), condition));
+    }
+    assert(where(new SQLServerDialect(), "active AND NOT hidden").canFind("_t1.active = 1 AND NOT _t1.hidden = 1"));
+}

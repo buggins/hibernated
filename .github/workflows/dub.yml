@@ -92,6 +92,10 @@ jobs:
         if: startsWith(matrix.os, 'ubuntu')
         run: dub test --config=ClickHouse
 
+      - name: unit tests (MSSQL configuration)
+        if: startsWith(matrix.os, 'ubuntu')
+        run: dub test --config=MSSQL
+
   build-examples:
     name: Test ${{ matrix.compiler }} on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
@@ -185,6 +189,15 @@ jobs:
           --health-timeout 3s
           --health-retries 5
 
+      # no health check: the step below waits for it
+      mssql:
+        image: mcr.microsoft.com/mssql/server:2022-latest
+        ports: [1433]
+        env:
+          MSSQL_PID: Developer
+          MSSQL_SA_PASSWORD: MSbbk4k77JKH88g54
+          ACCEPT_EULA: Y
+
     steps:
       - uses: actions/checkout@v4
 
@@ -229,3 +242,14 @@ jobs:
         run: |
           dub build --config=ClickHouse && ./bin/hdtest --host=127.0.0.1 --port=$PORT --database=default --user=default
 
+      - name: HD Test (SQL Server)
+        working-directory: ./hdtest
+        env:
+          PORT: ${{ job.services.mssql.ports[1433] }}
+          SERVER: ${{ job.services.mssql.id }}
+        run: |
+          for i in $(seq 60); do
+            docker exec $SERVER /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P MSbbk4k77JKH88g54 -b -Q "CREATE DATABASE hdtest" && break
+            sleep 2
+          done
+          dub build --config=MSSQL && ./bin/hdtest --host=127.0.0.1 --port=$PORT --database=hdtest --user=sa --password=MSbbk4k77JKH88g54

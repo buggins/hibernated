@@ -40,3 +40,7 @@ version( USE_CLICKHOUSE )
 {
     public import hibernated.dialects.clickhousedialect;
 }
+version( USE_MSSQL )
+{
+    public import hibernated.dialects.sqlserverdialect;
+}

@@ -24,6 +24,7 @@ private import std.traits : isCallable;
 
 private import ddbc.core : Connection, DataSource, DataSetReader, DataSetWriter, PreparedStatement, ResultSet, Statement;
 
+import ddbc.core : Decimal;
 import hibernated.type;
 import hibernated.dialect : Dialect;
 import hibernated.core;
@@ -1813,6 +1814,17 @@ Variant normalize(Variant v) {
     // variants of different type are not equal, normalize to make sure that keys Variant(1) and Variant(1L) are the same
     if (v.type == typeid(ulong) && v.get!ulong > long.max)
         return v; // convertsTo!long is true for a ulong too, and get!long would make it negative (#119)
+    if (v.type == typeid(Decimal)) {
+        // a key in a DECIMAL column, as SQL Server stores a ulong
+        import std.bigint : BigInt;
+        const d = v.get!Decimal;
+        const whole = d.unscaled.toBigInt();
+        if (d.scale == 0 && whole >= 0 && whole <= BigInt(ulong.max))
+            return normalize(Variant(d.toString().to!ulong));
+        if (d.scale == 0 && whole < 0 && whole >= BigInt(long.min))
+            return Variant(d.toLong());
+        return Variant(keyText(v));
+    }
     if (v.convertsTo!long)
         return Variant(v.get!long);
     else if (v.convertsTo!ulong)
@@ -1868,6 +1880,7 @@ private void enforceKeyGenerated(Variant key, const EntityInfo info, string what
 /// server in another timezone the text differs from the key's (a reference to an entity keyed by a `DateTime` isn't
 /// found then). Before #122 dates used `toString` (`2019-Sep-15`), which matches no stored value.
 package string keyText(Variant id) {
+    import core.time : days, Duration;
     import std.datetime : Date, DateTime, SysTime, TimeOfDay;
     import std.meta : AliasSeq;
     TypeInfo stored = id.type;
@@ -1887,6 +1900,11 @@ package string keyText(Variant id) {
                 return dt.date.toISOExtString() ~ " " ~ dt.timeOfDay.toISOExtString();
             }
         }
+    }
+    if (stored == typeid(Duration)) { // SQL Server's TIME
+        const Duration value = qualified is null ? id.get!Duration : id.get!(const Duration);
+        if (value >= Duration.zero && value < 1.days)
+            return (TimeOfDay(0, 0, 0) + value).toISOExtString();
     }
     return id.toString();
 }
@@ -2606,3 +2624,19 @@ class LazyCollectionLoader {
     }
 }
 
+unittest {
+    import core.time : hours, minutes, seconds;
+    import std.datetime : TimeOfDay;
+    assert(keyText(Variant(12.hours + 5.minutes + 7.seconds)) == keyText(Variant(TimeOfDay(12, 5, 7))));
+}
+
+unittest {
+    import std.conv : to;
+    // whole Decimals are the integers that generated and assigned keys are
+    foreach (text; ["0", "5", "-5", "18446744073709551615", "-9223372036854775808"]) {
+        const n = normalize(Variant(Decimal.fromString(text)));
+        assert(n == (text[0] == '-' ? Variant(text.to!long) : normalize(Variant(text.to!ulong))), text);
+    }
+    assert(normalize(Variant(Decimal.fromString("1.50"))) == Variant(keyText(Variant(Decimal.fromString("1.50")))));
+    assert(normalize(Variant(Decimal.fromString("18446744073709551616"))) == Variant("18446744073709551616"));
+}

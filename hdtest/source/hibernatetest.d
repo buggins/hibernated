@@ -37,6 +37,8 @@ abstract class HibernateTest {
             Dialect dialect = new PGSQLDialect();
         } else version (USE_CLICKHOUSE) {
             Dialect dialect = new ClickHouseDialect();
+        } else version (USE_MSSQL) {
+            Dialect dialect = new SQLServerDialect();
         }
         return dialect;
     }
@@ -70,6 +72,14 @@ abstract class HibernateTest {
             string[string] params = ClickHouseDriver.setUserAndPassword(
                     connectionParams.user, connectionParams.pass);
             DataSource ds = new ConnectionPoolDataSourceImpl(new ClickHouseDriver(), url, params);
+        } else version( USE_MSSQL ) {
+            import ddbc.drivers.mssqlddbc;
+            immutable string url = MSSQLDriver.generateUrl(
+                    connectionParams.host, connectionParams.port, connectionParams.database);
+            string[string] params = MSSQLDriver.setUserAndPassword(
+                    connectionParams.user, connectionParams.pass);
+            params["trust_server_certificate"] = "true"; // the test server's is self-signed
+            DataSource ds = new ConnectionPoolDataSourceImpl(new MSSQLDriver(), url, params);
         }
         return ds;
     }
