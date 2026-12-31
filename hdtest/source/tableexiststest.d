@@ -59,7 +59,7 @@ class TableExistsTest : HibernateTest {
                 Statement stmt = conn.createStatement();
                 scope (exit)
                     stmt.close();
-                stmt.executeUpdate("DROP TABLE IF EXISTS hdt_a_b");
+                stmt.executeUpdate(buildDialect().getDropTableSQL("hdt_a_b"));
             }
             DBInfo target = new DBInfo(buildDialect(), new SchemaInfoImpl!(TableExistsTarget));
             assert(target.getExistingTables(conn).length == 0, "hdt_a_b reported as existing");

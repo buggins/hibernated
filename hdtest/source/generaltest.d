@@ -336,12 +336,14 @@ class GeneralTest : HibernateTest {
       scope(exit) sess.remove(a3);
       result = sess.createQuery("FROM Asset WHERE name='O'''").list!Asset();
       assert(result.length == 1 && result[0].name == "O'", "assets named O': " ~ to!string(result.length));
+      version (USE_ORACLE) {} else { // an empty string is NULL there: see oracletest.d
       auto a4 = new Asset();
       a4.name = "";
       sess.save(a4);
       scope(exit) sess.remove(a4);
       result = sess.createQuery("FROM Asset WHERE name=''").list!Asset();
       assert(result.length == 1 && result[0].name == "", "assets with an empty name: " ~ to!string(result.length));
+      }
   }
 }
 

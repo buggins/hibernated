@@ -121,6 +121,9 @@ class UniqueKeyTest : HibernateTest {
             enum query = "SELECT count(*) FROM pg_indexes WHERE indexname IN ('badge_city_index', 'badge_issuer')";
         else version (USE_MSSQL)
             enum query = "SELECT count(*) FROM sys.indexes WHERE is_unique = 0 AND name IN ('badge_city_index', 'badge_issuer')";
+        else version (USE_ORACLE)
+            enum query = "SELECT count(*) FROM user_indexes WHERE uniqueness = 'NONUNIQUE'"
+                ~ " AND index_name IN ('BADGE_CITY_INDEX', 'BADGE_ISSUER')";
         else // none
             enum query = "SELECT 2 + count() FROM system.data_skipping_indices WHERE table = 'badge'";
         auto rs = stmt.executeQuery(query);

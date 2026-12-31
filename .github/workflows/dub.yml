@@ -96,6 +96,10 @@ jobs:
         if: startsWith(matrix.os, 'ubuntu')
         run: dub test --config=MSSQL
 
+      - name: unit tests (ORACLE configuration)
+        if: startsWith(matrix.os, 'ubuntu')
+        run: dub test --config=ORACLE
+
   build-examples:
     name: Test ${{ matrix.compiler }} on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
@@ -198,6 +202,19 @@ jobs:
           MSSQL_SA_PASSWORD: MSbbk4k77JKH88g54
           ACCEPT_EULA: Y
 
+      oracle:
+        image: gvenzl/oracle-free:23-slim-faststart
+        ports: [1521]
+        env:
+          ORACLE_PASSWORD: Oracle_test123
+          APP_USER: testuser
+          APP_USER_PASSWORD: Test_password123
+        options: >-
+          --health-cmd /opt/oracle/healthcheck.sh
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 60
+
     steps:
       - uses: actions/checkout@v4
 
@@ -253,3 +270,10 @@ jobs:
             sleep 2
           done
           dub build --config=MSSQL && ./bin/hdtest --host=127.0.0.1 --port=$PORT --database=hdtest --user=sa --password=MSbbk4k77JKH88g54
+
+      - name: HD Test (Oracle)
+        working-directory: ./hdtest
+        env:
+          PORT: ${{ job.services.oracle.ports[1521] }}
+        run: |
+          dub build --config=ORACLE && ./bin/hdtest --host=127.0.0.1 --port=$PORT --database=FREEPDB1 --user=testuser --password=Test_password123

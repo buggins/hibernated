@@ -1172,10 +1172,28 @@ class QueryParser {
                 case OperatorType.IN:
                     if (!needBraces)
                         res.appendSpace();
-                    addWhereCondition(t.children[0], currentPrecedency, dialect, res, operand);
-                    res.appendSQL(" IN (");
-                    addWhereCondition(t.children[1], currentPrecedency, dialect, res, operand);
-                    res.appendSQL(")");
+                    Token values = t.children[1];
+                    immutable size_t count = values.type == TokenType.CommaDelimitedList ? values.children.length : 1;
+                    immutable size_t limit = dialect.maxInListLength();
+                    if (limit == 0 || count <= limit) {
+                        addWhereCondition(t.children[0], currentPrecedency, dialect, res, operand);
+                        res.appendSQL(" IN (");
+                        addWhereCondition(values, currentPrecedency, dialect, res, operand);
+                        res.appendSQL(")");
+                        break;
+                    }
+                    res.appendSQL("(");
+                    foreach (i, value; values.children) {
+                        if (i % limit == 0) {
+                            if (i > 0)
+                                res.appendSQL(") OR ");
+                            addWhereCondition(t.children[0], currentPrecedency, dialect, res, operand);
+                            res.appendSQL(" IN (");
+                        } else
+                            res.appendSQL(", ");
+                        addWhereCondition(value, 0, dialect, res, operand);
+                    }
+                    res.appendSQL("))");
                     break;
 				case OperatorType.IS:
 				default:

@@ -44,3 +44,7 @@ version( USE_MSSQL )
 {
     public import hibernated.dialects.sqlserverdialect;
 }
+version( USE_ORACLE )
+{
+    public import hibernated.dialects.oracledialect;
+}

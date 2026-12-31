@@ -14,11 +14,11 @@ Guidance for AI coding agents working on **hibernated**, an ORM for D modelled o
 
 ## Configurations and dialects
 
-- dub configurations `full` (MySQL, SQLite, PGSQL), `MySQL`, `SQLite`, `PGSQL`, `ClickHouse` and `MSSQL` select the ddbc configuration of the same name (`subConfigurations`) and define `USE_<NAME>`. hibernated depends on ddbc `~>0.18.2`.
-- Dialects (`source/hibernated/dialects/`): MySQL, PostgreSQL, SQLite, ClickHouse, SQL Server. A dialect quotes identifiers, maps types and adapts generated SQL through the hooks in `dialect.d`: `getCreateTableSuffix`, `getUpdatePrefix`/`getUpdateSuffix`, `getQuerySuffix`, `supportsTransactions`, `supportsGeneratedKeys` (and `generateKey`), `appendInsertToFetchGeneratedKey`. Add a hook with a neutral default rather than a dialect check in generic code.
+- dub configurations `full` (MySQL, SQLite, PGSQL), `MySQL`, `SQLite`, `PGSQL`, `ClickHouse`, `MSSQL` and `ORACLE` select the ddbc configuration of the same name (`subConfigurations`) and define `USE_<NAME>`. hibernated depends on ddbc `~>0.18.2`.
+- Dialects (`source/hibernated/dialects/`): MySQL, PostgreSQL, SQLite, ClickHouse, SQL Server, Oracle. A dialect quotes identifiers, maps types and adapts generated SQL through the hooks in `dialect.d`: `getCreateTableSuffix`, `getUpdatePrefix`/`getUpdateSuffix`, `getQuerySuffix`, `supportsTransactions`, `supportsGeneratedKeys` (and `generateKey`), `appendInsertToFetchGeneratedKey`, `quoteAlias`/`getAliasedTableSQL`, `getDateTimeLiteralSQL`, `getDropTableSQL`, `getInsertRowsSQL`, `maxInListLength`. Add a hook with a neutral default rather than a dialect check in generic code.
 - ClickHouse differs most (see the module comment of `clickhousedialect.d`): `ENGINE = MergeTree` ordered by the key, updates as synchronous `ALTER TABLE ... UPDATE` mutations, no transactions (beginning one throws), no foreign keys or unique constraints, client-generated keys, `Date32`/`DateTime64(0)` dates, `join_use_nulls = 1` for HQL queries.
 - SQL Server (configuration `MSSQL`, ddbc's native driver; see the module comment of `sqlserverdialect.d`): `IDENTITY` keys, with `IDENTITY_INSERT` for a preset key (`getInsertWithKeySQL`); `OFFSET ... FETCH`, which needs an ORDER BY (`getPagingSQL`); unique indexes that leave out NULLs (`getNullableUniqueIndexSQL`); a `ulong` is a `DECIMAL(20, 0)`, so keys come back as `Decimal` (`normalize` in `session.d`); keys above 900 bytes are `NONCLUSTERED` (`getPrimaryKeySQL`); a boolean column is no condition by itself (`getBooleanConditionSQL`). It needs mssql-native 0.5.1, which ddbc 0.18.2 requires.
-- A dialect for Oracle (ddbc's ORACLE driver) doesn't exist yet.
+- Oracle 12.2 or later (configuration `ORACLE`, ddbc's native driver; see the module comment of `oracledialect.d`): an empty string is NULL, and string columns stay `NOT NULL` as in Java Hibernate; `Date`, `DateTime` and `TimeOfDay` are all `DATE` columns, so keys are converted back when they are read (`readStoredKey` in `metadata.d`); aliases are quoted (`"_t1"`) and have no `AS`; statements that need `IF EXISTS` are PL/SQL blocks; `IN` lists are split at 1000 values. 23ai accepts much that older versions don't (`IF EXISTS`, several rows in VALUES, `WHERE flag`, longer keys): test SQL on 18c too (`gvenzl/oracle-xe:18-slim-faststart`, service `XEPDB1`).
 
 ## Layout
 
@@ -46,11 +46,12 @@ cd examples/example1 && dub                    # the example
 cd hdtest && dub build --config=SQLite && ./bin/hdtest
 cd hdtest && dub build --config=PGSQL && ./bin/hdtest --host=127.0.0.1 --port=5432 --database=hdtest --user=testuser --password=...
                                                # likewise --config=MySQL and --config=ClickHouse (--database=default --user=default),
-                                               # and --config=MSSQL (--user=sa; create the database first)
+                                               # --config=MSSQL (--user=sa; create the database first)
+                                               # and --config=ORACLE (--database=FREEPDB1, the service name)
 ```
 
 - hdtest tests are classes derived from `HibernateTest` (`hdtest/source/hibernatetest.d`), with `@Test`, `@BeforeClass` and `@AfterClass` methods (`testrunner.d`), registered in `htestmain.d`. Each class builds its schema with its own entities (`buildSchema`).
-- CI runs hdtest with SQLite, MySQL 5.7, PostgreSQL, ClickHouse latest, ClickHouse 23.8 and SQL Server 2022 (service containers; the public test account `testuser` / `passw0rd`). Locally, start the databases with `docker run --rm` and stop them afterwards; read passwords from the container's environment rather than writing them into files or output.
+- CI runs hdtest with SQLite, MySQL 5.7, PostgreSQL, ClickHouse latest, ClickHouse 23.8, SQL Server 2022 and Oracle 23ai (service containers; the public test account `testuser` / `passw0rd`). Locally, start the databases with `docker run --rm` and stop them afterwards; read passwords from the container's environment rather than writing them into files or output.
 - hdtest builds hibernated through a path dependency, so it always tests the working tree.
 
 ## Design rules
