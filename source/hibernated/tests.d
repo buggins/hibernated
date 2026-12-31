@@ -4790,3 +4790,129 @@ unittest {
     }
     assert(where(new SQLServerDialect(), "active AND NOT hidden").canFind("_t1.active = 1 AND NOT _t1.hidden = 1"));
 }
+
+version (unittest) {
+    @Entity @Table("ora_day") static class OraDay {
+        @Id Date day;
+        DateTime changed;
+        TimeOfDay opens;
+        string name;
+        OraVisit[] visits;
+        @ManyToMany LazyCollection!OraGuest guests;
+    }
+    @Entity @Table("ora_visit") static class OraVisit {
+        @Id long id;
+        @ManyToOne OraDay day;
+    }
+    @Entity @Table("ora_guest") static class OraGuest {
+        @Id long id;
+        @ManyToMany LazyCollection!OraDay days;
+    }
+}
+
+// The hooks for databases such as Oracle: they are used everywhere, and by default change nothing (#66)
+unittest {
+    import hibernated.query : QueryParser;
+    import std.algorithm : canFind, count, map, sort;
+    import std.array : array, join, replicate;
+
+    static class OraLikeDialect : SQLiteDialect {
+        string[] dropped;
+        override string quoteAlias(string tableAlias) const {
+            return `"` ~ tableAlias ~ `"`;
+        }
+        override string getAliasedTableSQL(string quotedTableName, string quotedAlias) const {
+            return quotedTableName ~ " " ~ quotedAlias;
+        }
+        override string getDateTimeLiteralSQL(string text, SqlType type) {
+            return "TRIM(" ~ quoteSqlString(text ~ " ") ~ ")";
+        }
+        override string getDropTableSQL(string tableName) {
+            dropped ~= tableName;
+            return super.getDropTableSQL(tableName);
+        }
+        override string getInsertRowsSQL(string tableName, const string[] columnNames, size_t rows) const {
+            return "INSERT INTO " ~ quoteIfNeeded(tableName) ~ "(" ~ columnNames.join(", ") ~ ") "
+                ~ replicate(["SELECT ?, ?"], rows).join(" UNION ALL ");
+        }
+    }
+    EntityMetaData schema = new SchemaInfoImpl!(OraDay, OraVisit, OraGuest);
+    auto dialect = new OraLikeDialect();
+    const plain = new SQLiteDialect();
+
+    string where(Dialect d, string condition) {
+        import std.string : indexOf;
+        const sql = new QueryParser(schema, "FROM OraDay WHERE " ~ condition).makeSQL(d).sql;
+        return sql[sql.indexOf("WHERE ") + 6 .. $];
+    }
+    // only what is compared with a date or time property, and no patterns
+    assert(where(dialect, "day = '2024-01-31'") == `"_t1".day = TRIM('2024-01-31 ')`);
+    assert(where(new SQLiteDialect(), "day = '2024-01-31'") == "_t1.day = '2024-01-31'");
+    foreach (condition; ["'2024-01-31' < day", "day IN ('2024-01-31', '2024-02-01')", "(day) >= ('2024-01-31')",
+            "changed BETWEEN '2024-01-31' AND '2024-02-01'", "opens != '10:00:00'"])
+        assert(where(dialect, condition).count("TRIM('") * 2 == condition.count("'"), condition); // every literal
+    foreach (condition; ["name = '2024-01-31'", "day LIKE '2024%'", "name = 'a' AND day = :day"])
+        assert(!where(dialect, condition).canFind("TRIM"), condition);
+
+    // a relation has the key of the other entity
+    const visits = "FROM OraVisit WHERE day = '2024-01-31' AND id = '1'";
+    assert(new QueryParser(schema, visits).makeSQL(dialect).sql.canFind(`"_t1".ora_day_fk = TRIM('2024-01-31 ') AND "_t1".id = '1'`),
+        new QueryParser(schema, visits).makeSQL(dialect).sql);
+    // tables that refer to each other
+    assert(dialect.getDropCircularTablesSQL(["a", "b"]) == ["DROP TABLE IF EXISTS a", "DROP TABLE IF EXISTS b"]);
+    assert(dialect.dropped == ["a", "b"]);
+    dialect.dropped = null;
+
+    const joinTable = schema.findEntity("OraDay").findProperty("guests").joinTable;
+    assert(joinTable.getInsertSQL(plain, 2)
+        == "INSERT INTO ora_day_ora_guests(ora_day_fk, ora_guest_fk) VALUES (?, ?), (?, ?)", joinTable.getInsertSQL(plain, 2));
+    assert(joinTable.getLinksSelectSQL(plain, 1) == "SELECT _t1.day, _t2.id FROM ora_day AS _t1"
+        ~ " INNER JOIN ora_day_ora_guests AS _t1_t2 ON _t1.day=_t1_t2.ora_day_fk"
+        ~ " INNER JOIN ora_guest AS _t2 ON _t1_t2.ora_guest_fk=_t2.id WHERE _t1.day IN (?)", joinTable.getLinksSelectSQL(plain, 1));
+
+    if (!DB_TESTS_ENABLED)
+        return;
+    DataSource ds = getUnitTestDataSource();
+    if (ds is null)
+        return;
+    static if (SQLITE_TESTS_ENABLED) {
+        SessionFactory factory = new SessionFactoryImpl(schema, dialect, ds);
+        void updateSchema(bool create) {
+            Connection conn = ds.getConnection(); // the pool's only one
+            scope(exit) conn.close();
+            factory.getDBMetaData().updateDBSchema(conn, true, create);
+        }
+        updateSchema(true);
+        scope(exit) updateSchema(false);
+        assert(dialect.dropped.dup.sort.array == ["ora_day", "ora_day_ora_guests", "ora_guest", "ora_visit"]);
+
+        Session sess = factory.openSession();
+        scope(exit) sess.close();
+        OraDay day = new OraDay();
+        day.day = Date(2024, 1, 31);
+        day.changed = DateTime(2024, 1, 31, 10, 20, 30);
+        day.opens = TimeOfDay(9, 0, 0);
+        day.name = "d";
+        foreach (id; 1 .. 4) {
+            OraGuest guest = new OraGuest();
+            guest.id = id;
+            sess.save(guest);
+            day.guests ~= guest;
+        }
+        sess.save(day);
+        OraVisit visit = new OraVisit();
+        visit.id = 1;
+        visit.day = day;
+        sess.save(visit);
+        sess.clear();
+
+        visit = sess.get!OraVisit(1); // the key is a literal in the query for the day
+        assert(visit.day.name == "d" && visit.day.visits == [visit]);
+        assert(visit.day.guests[].map!(g => g.id).array.sort.array == [1, 2, 3]);
+        assert(sess.createQuery("SELECT g FROM OraDay AS d JOIN d.guests AS g WHERE d.changed > '2024-01-31' ORDER BY g.id")
+            .list!OraGuest().length == 3);
+        assert(sess.createQuery("SELECT v FROM OraVisit AS v LEFT JOIN v.day AS d WHERE d.opens = '09:00:00'")
+            .uniqueResult!OraVisit() is visit);
+        assert(sess.createQuery("FROM OraVisit WHERE day = '2024-01-31'").uniqueResult!OraVisit() is visit);
+    }
+}
