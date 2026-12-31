@@ -1464,7 +1464,7 @@ class SessionImpl : Session {
         ResultSet rs = stmt.executeQuery();
         scope(exit) rs.close();
         while (rs.next()) {
-            res ~= rs.getVariant(1);
+            res ~= readStoredKey(rs, 1, p.referencedEntity.getKeyProperty());
         }
         return res;
     }
@@ -1815,9 +1815,11 @@ Variant normalize(Variant v) {
     if (v.type == typeid(ulong) && v.get!ulong > long.max)
         return v; // convertsTo!long is true for a ulong too, and get!long would make it negative (#119)
     if (v.type == typeid(Decimal)) {
-        // a key in a DECIMAL column, as SQL Server stores a ulong
+        // a key in a DECIMAL column, as SQL Server stores a ulong and Oracle every long
         import std.bigint : BigInt;
-        const d = v.get!Decimal;
+        Decimal d = v.get!Decimal;
+        if (d.scale < 0)
+            d = d.rescaled(0); // Oracle's 10 is read as 1 with the scale -1
         const whole = d.unscaled.toBigInt();
         if (d.scale == 0 && whole >= 0 && whole <= BigInt(ulong.max))
             return normalize(Variant(d.toString().to!ulong));
@@ -2115,7 +2117,8 @@ class QueryImpl : Query
                 if (pi.oneToOne || pi.manyToOne) {
                     if (!discardChanges && sess.isChanged(pi, relations[i])) {
                         const int column = from.startColumn + pi.columnOffset;
-                        sess.setStoredReference(pi, relations[i], r.isNull(column) ? Variant.init : r.getVariant(column));
+                        sess.setStoredReference(pi, relations[i], r.isNull(column) ? Variant.init
+                            : readStoredKey(r, column, pi.referencedEntity.getKeyProperty()));
                         continue; // keep the change, `update` is to save it (#184)
                     }
                     trace("updating relations for " ~ from.pathString ~ "." ~ pi.propertyName);
@@ -2131,7 +2134,7 @@ class QueryImpl : Query
                                 sess.setReference(pi, relations[i], null);
                                 trace("relation " ~ pi.propertyName ~ " has null FK");
                             } else {
-                                Variant id = r.getVariant(from.startColumn + pi.columnOffset);
+                                Variant id = readStoredKey(r, from.startColumn + pi.columnOffset, pi.referencedEntity.getKeyProperty());
                                 Object existing = sess.peekFromCache(pi.referencedEntity.name, id);
                                 if (existing !is null) {
                                     trace("existing relation found in cache");
@@ -2240,8 +2243,8 @@ class QueryImpl : Query
             ResultSet rs = stmt.executeQuery();
             scope(exit) rs.close();
             while (rs.next()) {
-                string ownerText = keyText(rs.getVariant(1));
-                Variant otherKey = rs.getVariant(2);
+                string ownerText = keyText(readStoredKey(rs, 1, pi.entity.getKeyProperty()));
+                Variant otherKey = readStoredKey(rs, 2, pi.referencedEntity.getKeyProperty());
                 string otherText = keyText(otherKey);
                 if (ownerText in found && otherText in found[ownerText])
                     continue;
@@ -2637,6 +2640,10 @@ unittest {
         const n = normalize(Variant(Decimal.fromString(text)));
         assert(n == (text[0] == '-' ? Variant(text.to!long) : normalize(Variant(text.to!ulong))), text);
     }
+    import std.bigint : BigInt;
+    assert(normalize(Variant(Decimal.fromBigInt(BigInt(1), -1))) == Variant(10L));
+    assert(normalize(Variant(Decimal.fromBigInt(BigInt(-5), -3))) == Variant(-5000L));
+    assert(normalize(Variant(Decimal.fromBigInt(BigInt(1), -19))) == Variant(10_000_000_000_000_000_000UL));
     assert(normalize(Variant(Decimal.fromString("1.50"))) == Variant(keyText(Variant(Decimal.fromString("1.50")))));
     assert(normalize(Variant(Decimal.fromString("18446744073709551616"))) == Variant("18446744073709551616"));
 }

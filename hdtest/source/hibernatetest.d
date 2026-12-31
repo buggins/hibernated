@@ -22,6 +22,14 @@ struct ConnectionParams {
  * to a database using the appropriate driver and connection parameters. Tests annotated with
  * `@Test` can simply use a session factory to test hibernate queries.
  */
+/// `YYYY-MM-DD` as a date in SQL. Oracle doesn't read the plain string.
+string dateLiteral(string date) {
+    version (USE_ORACLE)
+        return "DATE '" ~ date ~ "'";
+    else
+        return "'" ~ date ~ "'";
+}
+
 abstract class HibernateTest {
     ConnectionParams connectionParams;
     SessionFactory sessionFactory;
@@ -39,6 +47,8 @@ abstract class HibernateTest {
             Dialect dialect = new ClickHouseDialect();
         } else version (USE_MSSQL) {
             Dialect dialect = new SQLServerDialect();
+        } else version (USE_ORACLE) {
+            Dialect dialect = new OracleDialect();
         }
         return dialect;
     }
@@ -80,6 +90,13 @@ abstract class HibernateTest {
                     connectionParams.user, connectionParams.pass);
             params["trust_server_certificate"] = "true"; // the test server's is self-signed
             DataSource ds = new ConnectionPoolDataSourceImpl(new MSSQLDriver(), url, params);
+        } else version( USE_ORACLE ) {
+            import ddbc.drivers.oracleddbc;
+            immutable string url = OracleDriver.generateUrl( // the database is the service name
+                    connectionParams.host, connectionParams.port, connectionParams.database);
+            string[string] params = OracleDriver.setUserAndPassword(
+                    connectionParams.user, connectionParams.pass);
+            DataSource ds = new ConnectionPoolDataSourceImpl(new OracleDriver(), url, params);
         }
         return ds;
     }

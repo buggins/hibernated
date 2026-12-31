@@ -8,7 +8,7 @@ import std.datetime : Date, days;
 import hibernated.core;
 
 import testrunner : Test;
-import hibernatetest : HibernateTest;
+import hibernatetest : dateLiteral, HibernateTest;
 
 // A many-to-many relation between entities keyed by strings and by dates. The join-table statements used to write
 // the keys into the SQL: string keys quoted only by doubling ', so a backslash broke them on MySQL and ClickHouse
@@ -394,7 +394,7 @@ class RelationKeyTest : HibernateTest {
                 if (cast(MySQLDialect) buildDialect() !is null) // not in the "full" configuration
                     other = "aBC"; // the same key for MySQL
             }
-            execute("INSERT INTO open_day_shops (shop_fk, open_day_fk) VALUES ('" ~ other ~ "', '2019-09-15')");
+            execute("INSERT INTO open_day_shops (shop_fk, open_day_fk) VALUES ('" ~ other ~ "', " ~ dateLiteral("2019-09-15") ~ ")");
             version (USE_CLICKHOUSE) // has no unique keys: a link may exist twice
                 execute("INSERT INTO open_day_shops (shop_fk, open_day_fk) VALUES ('Abc', '2019-09-15')");
         }
@@ -463,7 +463,7 @@ class RelationKeyTest : HibernateTest {
                 execute(sess, "DELETE FROM booking WHERE id=1");
                 execute(sess, "INSERT INTO booking (id, note, label_fk, holiday_fk) VALUES (1, 'old', 'Bk2', '2021-10-17')");
             } else {
-                execute(sess, "UPDATE booking SET label_fk='Bk2', holiday_fk='2021-10-17' WHERE id=1");
+                execute(sess, "UPDATE booking SET label_fk='Bk2', holiday_fk=" ~ dateLiteral("2021-10-17") ~ " WHERE id=1");
             }
             assert(sess.createQuery("FROM Booking").uniqueResult!Booking() is b);
             assert(b.label.name == "Bk2" && b.holiday.get().day == d2);
@@ -545,7 +545,8 @@ class RelationKeyTest : HibernateTest {
                     stmt.executeUpdate(sql);
                 });
             }
-            execute("INSERT INTO depot (name) VALUES ('Zz1'), ('Zz2'), ('Ze3')");
+            foreach (name; ["Zz1", "Zz2", "Ze3"])
+                execute("INSERT INTO depot (name) VALUES ('" ~ name ~ "')");
             string[] keys = ignoresCase ? ["zZ1", "Zz1", "ZZ1", "Zz2", "z\u00e93", "Ze3"] : ["Zz1", "Zz1", "Zz1", "Zz2", "Ze3", "Ze3"];
             foreach (i, key; keys)
                 execute("INSERT INTO van (id, weight, depot_fk) VALUES (" ~ to!string(i + 1) ~ ", 0, '" ~ key ~ "')");
@@ -583,12 +584,13 @@ class RelationKeyTest : HibernateTest {
                 sess.save(d);
             }
             sess.doWork((Connection conn) {
-                foreach (sql; ["INSERT INTO truck (id, weight, depot_fk) VALUES (1, 0, '" ~ other ~ "'), (2, 0, 'Dp1'), (3, 0, '" ~ other ~ "')",
-                        "INSERT INTO van (id, weight, depot_fk) VALUES (1, 0, '" ~ other ~ "'), (2, 0, 'Dp1'), (3, 0, '" ~ other ~ "')"]) {
-                    Statement stmt = conn.createStatement();
-                    scope(exit) stmt.close();
-                    stmt.executeUpdate(sql);
-                }
+                foreach (table; ["truck", "van"])
+                    foreach (i, key; [other, "Dp1", other]) {
+                        Statement stmt = conn.createStatement();
+                        scope(exit) stmt.close();
+                        stmt.executeUpdate("INSERT INTO " ~ table ~ " (id, weight, depot_fk) VALUES ("
+                            ~ to!string(i + 1) ~ ", 0, '" ~ key ~ "')");
+                    }
             });
             sess.clear();
             Depot load() {

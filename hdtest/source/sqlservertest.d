@@ -262,6 +262,14 @@ class SQLServerTest : HibernateTest {
         user = sess.get!BigKeyUser(1);
         assert(user.key.name == "held" && user.key.id == k.id);
         assert(sess.createQuery("FROM BigKey WHERE name = 'held'").uniqueResult!BigKey() is user.key);
+        foreach (ulong id; [1000, 50_001, 70_000]) {
+            BigKey preset = new BigKey();
+            preset.id = id;
+            preset.name = "preset";
+            sess.save(preset);
+            assert(sess.createQuery("FROM BigKey WHERE id = :I").setParameter("I", id).uniqueResult!BigKey() is preset);
+            sess.remove(preset);
+        }
     }
 
     @Test("sqlserver.paging-without-order")

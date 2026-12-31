@@ -16,7 +16,7 @@
         "dub": ">=1.14.0",
         "frontend": ">=2.097"
     },
-    "systemDependencies": "Depending on configuration: ODBC, PostgreSQL and/or SQLite v3 (none for ClickHouse and SQL Server)",
+    "systemDependencies": "Depending on configuration: ODBC, PostgreSQL and/or SQLite v3 (none for ClickHouse, SQL Server and Oracle)",
     "configurations": [
         {
             "name": "full",
@@ -62,6 +62,13 @@
             "versions": ["USE_MSSQL"],
             "subConfigurations": {
                 "ddbc": "MSSQL"
+            }
+        },
+        {
+            "name": "ORACLE",
+            "versions": ["USE_ORACLE"],
+            "subConfigurations": {
+                "ddbc": "ORACLE"
             }
         }
     ]

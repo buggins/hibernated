@@ -51,15 +51,23 @@ class CancelQueryTest : HibernateTest {
             stmt.executeUpdate(sql);
     }
 
+    version (USE_ORACLE) { // IF EXISTS needs 23ai
+        enum dropViewSQL = "DROP VIEW slow_rows";
+        enum dropTableSQL = "BEGIN EXECUTE IMMEDIATE 'DROP TABLE slow_rows'; EXCEPTION WHEN OTHERS THEN NULL; END;";
+    } else {
+        enum dropViewSQL = "DROP VIEW IF EXISTS slow_rows";
+        enum dropTableSQL = "DROP TABLE IF EXISTS slow_rows";
+    }
+
     /// The view an earlier run may have left behind would make the schema setup's DROP TABLE fail.
     @BeforeClass
     void dropView() {
-        run("DROP VIEW IF EXISTS slow_rows", true);
+        run(dropViewSQL, true);
     }
 
     @AfterClass
     void dropViewAfter() {
-        run("DROP VIEW IF EXISTS slow_rows", true);
+        run(dropViewSQL, true);
     }
 
     /// Replaces the table the schema setup created for `SlowRow` with a slow view. (The versions in the order of
@@ -67,8 +75,8 @@ class CancelQueryTest : HibernateTest {
     /// returns early when the query timeout interrupts it, so the view joins instead (about 20 seconds without the
     /// timeout: cancelQuery() can't stop it, so a timeout that doesn't work fails the test instead of hanging it).
     void createSlowView(bool forTimeout = false) {
-        run("DROP VIEW IF EXISTS slow_rows", true); // an earlier test's
-        run("DROP TABLE IF EXISTS slow_rows");
+        run(dropViewSQL, true); // an earlier test's
+        run(dropTableSQL);
         version (USE_SQLITE) {
             run("CREATE VIEW slow_rows AS WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c "
                 ~ "LIMIT 2000000000) SELECT MAX(x) AS id FROM c");
@@ -87,6 +95,9 @@ class CancelQueryTest : HibernateTest {
         } else version (USE_MSSQL) {
             run("CREATE VIEW slow_rows AS SELECT COUNT_BIG(*) AS id FROM sys.all_columns a, sys.all_columns b, "
                 ~ "sys.all_columns c WHERE CHECKSUM(a.name, b.name, c.name) = 7");
+        } else version (USE_ORACLE) {
+            run("CREATE VIEW slow_rows AS SELECT COUNT(*) AS id FROM all_objects a, all_objects b, all_objects c "
+                ~ "WHERE ORA_HASH(a.object_name || b.object_name || c.object_name) = 7");
         }
     }
 

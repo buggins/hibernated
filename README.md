@@ -18,8 +18,7 @@ Currently hiberanted supports:
  - Postgres
  - ClickHouse 23.8 or later (configuration `ClickHouse`)
  - SQL Server 2017 or later (configuration `MSSQL`; tests are run against SQL Server 2022)
-
-There is no dialect for Oracle yet, although DDBC has a driver for it.
+ - Oracle 12.2 or later (configuration `ORACLE`; tests are run against Oracle 23ai)
 
 ### SQLite
 
@@ -71,6 +70,32 @@ The `MSSQL` configuration uses DDBC's native driver, so no ODBC driver is needed
  - Only `ubyte` has an unsigned type. `ushort`, `uint` and `ulong` are stored as `INT`, `BIGINT` and `DECIMAL(20, 0)`.
  - `listRows` and `uniqueRow` give the driver's types: a `Decimal` for a `ulong` property, a `SysTime` for a `DateTime` and
    a `Duration` for a `TimeOfDay`. Objects have the types of their properties.
+
+### Oracle
+
+The `ORACLE` configuration uses DDBC's native driver, so neither an ODBC driver nor Oracle's Instant Client is needed. The
+database is the service name. What differs from the other databases:
+
+ - Oracle stores an empty string as NULL. As in Java Hibernate, string columns are still `NOT NULL`, so saving `""` in a
+   `string` property fails with Oracle's error (ORA-01400). With `@Null` it can be saved, and reads back as null. In HQL,
+   `name = ''` is never true: use `name IS NULL`.
+ - Strings are `VARCHAR2(n CHAR)`: 255 characters without a length in `@Column`. Oracle limits them to 4000 bytes, which can
+   be fewer than 4000 characters. A length above 4000 gives `CLOB`, which can't be a key, have an index, be compared with `=`
+   or be sorted.
+ - `Date`, `DateTime` and `TimeOfDay` are stored as `DATE`, which has no fractions of a second; a `TimeOfDay` is on
+   1970-01-01. Strings such as `'2024-01-31'` in HQL are converted when they are compared with such a property.
+ - Before Oracle 23ai a key can have 6398 bytes. An `@EmbeddedId` that can be longer, with 4 bytes for each character, gets
+   no primary key; the table of a `@ManyToMany` relation between two entities with such long keys can't be created.
+ - Saving an object with a preset `@Generated` key doesn't change which keys are generated later.
+ - A `@Generated` string that isn't the key is nullable, as it has no default other than NULL.
+ - `updateDBSchema` drops tables together with the foreign keys that refer to them, also those of tables that don't belong to
+   the schema. PostgreSQL and SQL Server refuse to drop a table then.
+ - Selecting a property twice and ordering by it is an error, and there is no `%` operator.
+ - Reserved words such as `level` or `size`, and names that begin with `_`, are quoted and so stay in lower case: write
+   `"level"` in your own SQL. So are names of functions such as `current_date`; for a column of an existing table that was
+   created without quotes, give the name in upper case: `@Column("CURRENT_DATE")`.
+ - `listRows` and `uniqueRow` give the driver's types: a `Decimal` for `long` and `ulong` properties, a number for `bool`,
+   and a `DateTime` for `Date` and `TimeOfDay`. Objects have the types of their properties.
 
 ## Collections:
 

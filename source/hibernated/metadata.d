@@ -318,6 +318,19 @@ public:
 }
 
 /// Metadata of single entity
+/// A value of the key `key`, or of a foreign key with it, from a column of a result. Oracle has one type for dates
+/// and times, which reads as a `DateTime`: a `Date` or `TimeOfDay` key becomes what the entity has.
+package Variant readStoredKey(DataSetReader r, int column, const PropertyInfo key) {
+    Variant value = r.getVariant(column);
+    if (value.type == typeid(DateTime) && key.columnType !is null) {
+        if (key.columnType.getSqlType() == SqlType.DATE)
+            return Variant(value.get!DateTime.date);
+        if (key.columnType.getSqlType() == SqlType.TIME)
+            return Variant(value.get!DateTime.timeOfDay);
+    }
+    return value;
+}
+
 class EntityInfo {
 
     package EntityMetaData _metadata;
@@ -382,7 +395,7 @@ class EntityInfo {
             //trace("Reading key from columns = ", em, ", columnsRead=", columnsRead);
             return Variant(em);
         }
-        return r.getVariant(startColumn + keyProperty.columnOffset);
+        return readStoredKey(r, startColumn + keyProperty.columnOffset, keyProperty);
     }
     /// sets key value from Variant
     void setKey(Object obj, Variant value) const { keyProperty.setFunc(obj, value); }

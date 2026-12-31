@@ -51,6 +51,13 @@
             "subConfigurations": {
                 "hibernated": "MSSQL"
             }
+        },
+        {
+            "name": "ORACLE",
+            "versions": ["USE_ORACLE"],
+            "subConfigurations": {
+                "hibernated": "ORACLE"
+            }
         }
     ]
 }

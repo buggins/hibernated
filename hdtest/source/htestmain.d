@@ -25,6 +25,7 @@ import uniquekeytest : UniqueKeyTest;
 import enumtest : EnumTest;
 import pagingtest : PagingTest;
 version (USE_MSSQL) import sqlservertest : SQLServerTest;
+version (USE_ORACLE) import oracletest : OracleTest;
 
 void enableTraceLogging() {
     static if (__traits(compiles, (){ import std.logger; })) {
@@ -126,6 +127,13 @@ int main(string[] args) {
     SQLServerTest test15 = new SQLServerTest();
     test15.setConnectionParams(par);
     runTests(test15);
+  }
+
+  // Types, empty strings, keys, literals and indexes on Oracle
+  version (USE_ORACLE) {
+    OracleTest test16 = new OracleTest();
+    test16.setConnectionParams(par);
+    runTests(test16);
   }
 
   // TODO: Some tests that run after this have errors, find out why.

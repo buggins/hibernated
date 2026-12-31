@@ -219,6 +219,12 @@ abstract class Dialect {
         return column;
     }
 
+    /// The largest number of values in the list of an `IN`, or 0 for no limit, which is the default. A longer list in HQL,
+    /// or one for loading relations, becomes several: `(x IN (...) OR x IN (...))`.
+    size_t maxInListLength() const {
+        return 0;
+    }
+
     /// Beginning of an UPDATE statement, up to the column assignments: "UPDATE <table> SET " by default.
     string getUpdatePrefix(string quotedTableName) {
         return "UPDATE " ~ quotedTableName ~ " SET ";
@@ -608,7 +614,8 @@ version (USE_MYSQL) {
 } else version (USE_PGSQL) {
 } else version (USE_CLICKHOUSE) {
 } else version (USE_MSSQL) {
+} else version (USE_ORACLE) {
 } else {
-    pragma(msg, "No DB type version definition specified. Add one or more versions to command line: USE_MYSQL, USE_PGSQL, USE_SQLITE, USE_CLICKHOUSE, USE_MSSQL");
+    pragma(msg, "No DB type version definition specified. Add one or more versions to command line: USE_MYSQL, USE_PGSQL, USE_SQLITE, USE_CLICKHOUSE, USE_MSSQL, USE_ORACLE");
 }
 
