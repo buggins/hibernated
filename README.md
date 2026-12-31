@@ -68,8 +68,6 @@ The `MSSQL` configuration uses DDBC's native driver, so no ODBC driver is needed
  - In a `LIKE` pattern, `[` starts a set of characters; write `[[]` for the character itself.
  - Naming the same property twice in `ORDER BY` is an error.
  - Only `ubyte` has an unsigned type. `ushort`, `uint` and `ulong` are stored as `INT`, `BIGINT` and `DECIMAL(20, 0)`.
- - `listRows` and `uniqueRow` give the driver's types: a `Decimal` for a `ulong` property, a `SysTime` for a `DateTime` and
-   a `Duration` for a `TimeOfDay`. Objects have the types of their properties.
 
 ### Oracle
 
@@ -94,8 +92,6 @@ database is the service name. What differs from the other databases:
  - Reserved words such as `level` or `size`, and names that begin with `_`, are quoted and so stay in lower case: write
    `"level"` in your own SQL. So are names of functions such as `current_date`; for a column of an existing table that was
    created without quotes, give the name in upper case: `@Column("CURRENT_DATE")`.
- - `listRows` and `uniqueRow` give the driver's types: a `Decimal` for `long` and `ulong` properties, a number for `bool`,
-   and a `DateTime` for `Date` and `TimeOfDay`. Objects have the types of their properties.
 
 ## Collections:
 
@@ -147,6 +143,25 @@ They count rows of the database. Order by something unique, such as the key, or 
 joins a collection, an object has one row for each of its members that match. In a query that selects the optional side of a
 `LEFT JOIN`, rows without an object count too, so a short or empty page isn't always the last one.
 
+## Rows:
+
+`listRows` and `uniqueRow` read the selected properties without creating objects. Each value is a `Variant` with the type of
+its property, whatever the database stores:
+
+```D
+foreach (row; sess.createQuery("SELECT a.title, a.published, a.status FROM Article AS a").listRows()) {
+    string title = row[0].get!string;
+    DateTime published = row[1].get!DateTime;
+    Status status = row[2].get!Status;
+}
+```
+
+ - A NULL is a `Variant` without a value: check `hasValue`. The value of a `Nullable!int` property is an `int`.
+ - An enum property gives the enum: use `get!Status`, then `to!string` or a cast for its name or number.
+ - A `@ManyToOne` property, or a `@OneToOne` one with a column, gives the key of the object.
+
+Until version 0.16 the values had the driver's types, which differ between the databases: a date from SQLite was a string.
+
 ## Enums:
 
 An enum property is mapped when it has `@Enumerated` or `@Column`:
@@ -168,6 +183,8 @@ sess.createQuery("FROM Article WHERE previous = :s").setParameter("s", Status.dr
    only at the end, because the stored numbers stay as they are.
  - By name works for every enum. Renaming a member needs an update of the stored names: loading a name that the enum
    doesn't have throws a `HibernatedException`.
+ - As a parameter, an enum can only be compared with a property of that enum. For any other property, give its number
+   (`cast(int) status`) or its name (`status.to!string`); the enum itself throws a `QueryParameterException`.
 
 ## Sample code:
 

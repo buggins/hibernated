@@ -354,6 +354,7 @@ abstract class Query
     }
 
     /// Convenience method to return a single instance that matches the query, or null if the query returns no results.
+	/// The values are the same as in `listRows`.
 	Variant[] uniqueRow();
 	/// Return the query results as a List of entity objects
 	Object[] listObjects();
@@ -361,7 +362,9 @@ abstract class Query
     T[] list(T : Object)() {
         return cast(T[])listObjects();
     }
-    /// Return the query results as a List which each row as Variant array
+    /// Return the query results as a List which each row as Variant array.
+    /// Each value has the type of its property on every database: a `DateTime` for a `DateTime` property, the enum for an
+    /// enum property. A reference gives the key of its object, a `Nullable!T` a `T`, and a NULL is an empty `Variant`.
 	Variant[][] listRows();
 
 	/// Bind a value to a named query parameter (all :parameters used in query should be bound before executing query).
@@ -1307,8 +1310,9 @@ class SessionImpl : Session {
         if (id.type != typeid(string))
             return id;
         const name = info.keyProperty.propertyName;
-        Variant[][] rows = createQuery("SELECT a." ~ name ~ " FROM " ~ info.name ~ " AS a WHERE a." ~ name ~ "=:Id")
-            .setParameter("Id", id).listRows();
+        QueryImpl q = cast(QueryImpl) createQuery("SELECT a." ~ name ~ " FROM " ~ info.name ~ " AS a WHERE a." ~ name
+                ~ "=:Id").setParameter("Id", id);
+        Variant[][] rows = q.listDriverRows();
         return rows.length > 0 ? rows[0][0] : id;
     }
 
@@ -2357,7 +2361,7 @@ class QueryImpl : Query
                 ~ " AS a WHERE " ~ condition);
         q.timeout = timeout;
         string[] res;
-        foreach (row; q.listRows())
+        foreach (row; q.listDriverRows())
             res ~= keyText(row[0]);
         return res;
     }
@@ -2544,6 +2548,17 @@ class QueryImpl : Query
 
     /// Return the query results as a List which each row as Variant array
 	override Variant[][] listRows() {
+		const columns = query.columns;
+		assert(columns.length == query.colCount);
+		return readRows((ResultSet rs, int i) => columns[i - 1].readValue(rs, i));
+	}
+
+	/// The same with the values as the driver gives them, for keys that are compared with foreign keys read that way.
+	package Variant[][] listDriverRows() {
+		return readRows((ResultSet rs, int i) => rs.getVariant(i));
+	}
+
+	private Variant[][] readRows(scope Variant delegate(ResultSet, int) readValue) {
 		params.checkAllParametersSet();
 		sess.checkClosed();
 
@@ -2558,7 +2573,7 @@ class QueryImpl : Query
 		while(rs.next()) {
 			Variant[] row = new Variant[query.colCount];
 			for (int i = 1; i<=query.colCount; i++)
-				row[i - 1] = rs.getVariant(i);
+				row[i - 1] = readValue(rs, i);
 			res ~= row;
 		}
 		return res.length > 0 ? res : null;

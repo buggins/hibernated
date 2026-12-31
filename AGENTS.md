@@ -64,7 +64,8 @@ cd hdtest && dub build --config=PGSQL && ./bin/hdtest --host=127.0.0.1 --port=54
 4. **Transactions** (#135): a failed `commit()` leaves the transaction active (call `rollback()`); `rollback()` ends it even when it fails, and clears the session's cache (`Session.clear`), since cached entities may hold state the rollback undid; `Session.close()` rolls back an active transaction. Nothing may throw while a rollback error unwinds: LDC aborts on a second exception there.
 5. **ddbc's exceptions pass through unchanged,** so callers can act on its classes (`SQLTransactionRollbackException`, `SQLTimeoutException`, `SQLNonTransientConnectionException`, SQLSTATE `57014` for a cancel).
 6. **Public API:** `Session`, `Query` and the other public classes and interfaces are implemented outside hibernated too (wrappers, test doubles). In a release that promises compatibility, a new method gets a concrete default (as `Query.setTimeout` in 0.8.1) instead of being abstract.
-7. **Changes need an hdtest test** for the databases they touch, run against the real servers, and a unit test in `tests.d` where SQLite is enough.
+7. **Rows have the properties' types** (#235): `listRows` and `uniqueRow` read each column with the property's generated reader (`PropertyInfo.readValue`), never with `getVariant`. Keys that are compared with foreign keys are read as the driver gives them (`QueryImpl.listDriverRows`, `readStoredKey`): use those inside the session.
+8. **Changes need an hdtest test** for the databases they touch, run against the real servers, and a unit test in `tests.d` where SQLite is enough.
 
 ## Local environment
 

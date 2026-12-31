@@ -109,9 +109,15 @@ class EnumTest : HibernateTest {
         // what is in the database
         Variant[][] rows = sess.createQuery(
             "SELECT t.byColumn, t.byName, t.colour, t.hidden FROM Ticket AS t WHERE t.id = 2").listRows();
-        assert(rows.length == 1 && rows[0][0].coerce!long == 6);
-        assert(rows[0][1].get!string == "inReview" && rows[0][2].get!string == "green");
-        assert(rows[0][3].get!string == "inReview");
+        assert(rows.length == 1 && rows[0][0].get!Status == Status.published);
+        assert(rows[0][1].get!Status == Status.inReview && rows[0][2].get!Colour == Colour.green);
+        assert(rows[0][3].get!Status == Status.inReview);
+
+        // the values of a row as parameters
+        assert(ids(sess, "t.byColumn = :s", q => cast(void) q.setParameter("s", rows[0][0])) == [2]);
+        assert(ids(sess, "t.byName = :s", q => cast(void) q.setParameter("s", rows[0][1])) == [2]);
+        assert(ids(sess, "t.colour = :s", q => cast(void) q.setParameter("s", rows[0][2])) == [2]);
+        assertThrown!HibernatedException(ids(sess, "t.colour = :s", q => cast(void) q.setParameter("s", rows[0][0])));
 
         // a parameter is compared as the property is stored
         void both(Query q) { q.setParameter("s", Status.inReview); }
@@ -136,6 +142,10 @@ class EnumTest : HibernateTest {
         assert(ids(sess, "t.byName = 'inReview' AND t.byColumn = 6") == [2]);
         assert(ids(sess, "t.byName = :n", q => cast(void) q.setParameter("n", "inReview")) == [2]);
         assert(ids(sess, "t.maybe IS NULL AND t.maybeName IS NULL") == [1, 3]);
+        // not compared with an enum property: the number or the name is needed
+        assertThrown!QueryParameterException(ids(sess, "t.id = :s", q => cast(void) q.setParameter("s", Severity.low)));
+        assertThrown!QueryParameterException(ids(sess, "t.id = :s", q => cast(void) q.setParameter("s", rows[0][0])));
+        assert(ids(sess, "t.id = :s", q => cast(void) q.setParameter("s", cast(int) Severity.low)) == [1]);
         // another enum
         assertThrown!QueryParameterException(ids(sess, "t.byName = :s",
             q => cast(void) q.setParameter("s", Severity.low)));

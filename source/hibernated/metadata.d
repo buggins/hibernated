@@ -141,6 +141,8 @@ public:
     alias ReaderFunc = void function(Object, DataSetReader, int index);
     /// writes simple property value to data set from object
     alias WriterFunc = void function(Object, DataSetWriter, int index);
+    /// reads a simple property's value from a data set, in the type of the property
+    alias ValueReaderFunc = Variant function(DataSetReader, int index);
     /// copy property from second passed object to first
     alias CopyFunc = void function(Object, Object);
     /// returns simple property as Variant
@@ -284,6 +286,36 @@ public:
     PropertyInfo withIndex(string name) {
         _index = name;
         return this;
+    }
+
+    private ValueReaderFunc _valueReader;
+    /// Internal: called by the generated code.
+    PropertyInfo withValueReader(ValueReaderFunc reader) {
+        _valueReader = reader;
+        return this;
+    }
+
+    /// an enum in a `Variant` as the property's column stores it
+    package alias EnumWriterFunc = Variant function(Variant);
+    private EnumWriterFunc _enumWriter;
+    /// Internal: called by the generated code.
+    PropertyInfo withEnumWriter(EnumWriterFunc writer) {
+        _enumWriter = writer;
+        return this;
+    }
+    /// The value for the column of this enum property: `value` holds the property's enum.
+    package Variant enumColumnValue(Variant value) const {
+        return _enumWriter is null ? value : _enumWriter(value);
+    }
+
+    /// The value of this property's column `index` in the type of the property, for `Query.listRows` (#235): a
+    /// reference gives the key, a `Nullable` its value, and a NULL is an empty `Variant`.
+    package Variant readValue(DataSetReader r, int index) const {
+        if (r.isNull(index))
+            return Variant();
+        const PropertyInfo stored = oneToOne || manyToOne ? referencedEntity.keyProperty : this;
+        // no reader: a PropertyInfo that wasn't generated, or a reference to an entity with an @EmbeddedId
+        return stored._valueReader is null ? r.getVariant(index) : stored._valueReader(r, index);
     }
 
     package void updateJoinTable() {
@@ -2424,7 +2456,7 @@ static immutable string[] ColumnTypeDatasetReaderCode =
      "Nullable!DateTime(r.getDateTime(index))", //NULLABLE_DATETIME_TYPE, // Nullable!std.datetime.DateTime
      "Nullable!Date(r.getDate(index))", //NULLABLE_DATE_TYPE, // Nullable!std.datetime.Date
      "Nullable!TimeOfDay(r.getTime(index))", //NULLABLE_TIME_TYPE, // Nullable!std.datetime.TimeOfDay
-     "r.getBytes(index)", //BYTE_ARRAY_TYPE, // byte[]
+     "cast(byte[]) r.getUbytes(index)", //BYTE_ARRAY_TYPE, // byte[] (ddbc's MySQL driver has no getBytes for a BLOB)
      "r.getUbytes(index)", //UBYTE_ARRAY_TYPE, // ubyte[]
      ];
 
@@ -2580,6 +2612,46 @@ unittest {
     assertThrown!VariantException(variantToBool(Variant('1')));
     assertThrown!VariantException(variantToBool(Variant(cast(char) 1)));
     assertThrown!VariantException(variantToBool(Variant(cast(const dchar) 0)));
+}
+
+/// Internal: used by the generated code. An integer that doesn't fit in `T` throws `ConvOverflowException`: some drivers'
+/// `getInt` and the like cut it off (SQLite).
+T readInteger(T)(DataSetReader r, int index) {
+    return to!T(r.getLong(index));
+}
+
+/// The code that reads a column for `propertyValueToVariant`.
+private string getColumnTypeValueReadCode(T, string m)() {
+    string code = getColumnTypeDatasetReadCode!(T, m)();
+    static foreach (type; ["Byte", "Ubyte", "Short", "Ushort", "Int", "Uint"])
+        code = code.replace("r.get" ~ type ~ "(index)", "hibernated.metadata.readInteger!" ~ type.toLower ~ "(r, index)");
+    return code;
+}
+
+/// Internal: used by the generated code. The value read for a property of type `P`, from a column that isn't NULL.
+Variant propertyValueToVariant(P)(P value) {
+    static if (is(P == Nullable!V, V))
+        return Variant(value.get);
+    else static if (!is(P == enum) && is(P : const(E)[], E)) {
+        // drivers may return an empty value as null, which reads as no value
+        if (value is null) {
+            static if (is(P == string))
+                return Variant("");
+            else
+                return Variant((new E[1])[0 .. 0]);
+        }
+        return Variant(value);
+    } else
+        return Variant(value);
+}
+
+unittest {
+    assert(propertyValueToVariant(Nullable!int(5)).get!int == 5);
+    assert(propertyValueToVariant(cast(ushort) 7).type == typeid(ushort));
+    const text = propertyValueToVariant(cast(string) null);
+    assert(text.get!(const string) !is null && text.get!(const string) == "");
+    const bytes = propertyValueToVariant(cast(byte[]) null);
+    assert(bytes.get!(const(byte[])) !is null && bytes.get!(const(byte[])).length == 0);
 }
 
 /// Internal: used by the generated setters of `byte[]` and `ubyte[]` properties. The array in `value`, which may also
@@ -3488,6 +3560,20 @@ string getSimplePropertyDef(T, immutable string m)() {
             "    " ~ entityClassName ~ " entity = cast(" ~ entityClassName ~ ")obj; \n" ~
             "    " ~ propertyWriteCode ~ " \n" ~
             " }\n";
+    // `entity` is only there for the typeof(entity.property) of an enum
+    immutable string valueReaderFuncDef = "\n" ~
+        "function Variant(DataSetReader r, int index) { \n" ~
+            "    " ~ entityClassName ~ " entity; \n" ~
+            "    return hibernated.metadata.propertyValueToVariant(" ~ getColumnTypeValueReadCode!(T, m)() ~ "); \n" ~
+            " }\n";
+    static if (isEnumMember!(T, m))
+        immutable string enumWriterDef = ".withEnumWriter(function Variant(Variant value) { \n" ~
+            "    " ~ entityClassName ~ " entity; \n" ~
+            "    return Variant(hibernated.metadata.enumToColumn!(" ~ quoteBool(isEnumByName!(T, m)) ~
+            ")(value.get!(hibernated.metadata.EnumOfType!(typeof(" ~ propertyReadCode ~ "))))); \n" ~
+            " })";
+    else
+        immutable string enumWriterDef = "";
     immutable string writerFuncDef = "\n" ~
         "function(Object obj, DataSetWriter r, int index) { \n" ~
             "    " ~ entityClassName ~ " entity = cast(" ~ entityClassName ~ ")obj; \n" ~
@@ -3527,7 +3613,7 @@ string getSimplePropertyDef(T, immutable string m)() {
             "}\n";
 
     static assert (typeName != null, "Cannot determine column type for member " ~ m ~ " of type " ~ T.stringof);
-    return "    new PropertyInfo(" ~
+    return "    (new PropertyInfo(" ~
             quoteString(propertyName) ~ ", " ~
             quoteString(columnName) ~ ", " ~
             typeName ~ ", " ~
@@ -3547,7 +3633,7 @@ string getSimplePropertyDef(T, immutable string m)() {
             isNullFuncDef ~ ", " ~
             copyFuncDef ~ ", " ~
             generatorFuncDef ~
-            ")";
+            ")).withValueReader(" ~ valueReaderFuncDef ~ ")" ~ enumWriterDef;
 }
 
 /// creates "new PropertyInfo(...)" code to create property metadata for member m of class T
