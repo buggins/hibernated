@@ -161,6 +161,23 @@ abstract class Dialect {
         return true;
     }
 
+    /// The PRIMARY KEY clause of a CREATE TABLE for several columns: of an `@EmbeddedId`, or of the table of a
+    /// `@ManyToMany` relation.
+    /// Params:
+    ///   columnNames = the columns, in the order of the key
+    ///   keyProperties = for each of them, the property its type comes from
+    string getPrimaryKeySQL(string[] columnNames, const PropertyInfo[] keyProperties) {
+        return "PRIMARY KEY " ~ createFieldListSQL(columnNames);
+    }
+
+    /// The condition that a boolean column is true, where HQL has just the property (`WHERE active`, `NOT u.active`). By
+    /// default the column itself; for databases that don't take it for a condition, a comparison.
+    /// Params:
+    ///   column = the column as it is written in the statement, with the alias of its table
+    string getBooleanConditionSQL(string column) {
+        return column;
+    }
+
     /// Beginning of an UPDATE statement, up to the column assignments: "UPDATE <table> SET " by default.
     string getUpdatePrefix(string quotedTableName) {
         return "UPDATE " ~ quotedTableName ~ " SET ";
@@ -549,7 +566,8 @@ version (USE_MYSQL) {
 } else version (USE_SQLITE) {
 } else version (USE_PGSQL) {
 } else version (USE_CLICKHOUSE) {
+} else version (USE_MSSQL) {
 } else {
-    pragma(msg, "No DB type version definition specified. Add one or more versions to command line: USE_MYSQL, USE_PGSQL, USE_SQLITE, USE_CLICKHOUSE");
+    pragma(msg, "No DB type version definition specified. Add one or more versions to command line: USE_MYSQL, USE_PGSQL, USE_SQLITE, USE_CLICKHOUSE, USE_MSSQL");
 }
 

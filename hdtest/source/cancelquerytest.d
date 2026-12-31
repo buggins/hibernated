@@ -84,6 +84,9 @@ class CancelQueryTest : HibernateTest {
             run("CREATE VIEW slow_rows AS SELECT CAST(1 AS bigint) AS id FROM pg_sleep(30)");
         } else version (USE_CLICKHOUSE) {
             run("CREATE VIEW slow_rows AS SELECT toInt64(sum(number)) AS id FROM numbers(100000000000)");
+        } else version (USE_MSSQL) {
+            run("CREATE VIEW slow_rows AS SELECT COUNT_BIG(*) AS id FROM sys.all_columns a, sys.all_columns b, "
+                ~ "sys.all_columns c WHERE CHECKSUM(a.name, b.name, c.name) = 7");
         }
     }
 

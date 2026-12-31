@@ -1056,8 +1056,10 @@ class QueryParser {
     }
 
     // Converts a token into SQL and appends it to a WHERE section of a query.
-	// `compared` is the enum property that the token's value is compared with, if any (#24).
-	void addWhereCondition(Token t, int basePrecedency, Dialect dialect, ParsedQuery res, PropertyInfo compared = null) {
+	// `compared` is the enum property that the token's value is compared with, if any (#24); `condition` tells that the
+	// token stands as a condition itself, not as a value in one.
+	void addWhereCondition(Token t, int basePrecedency, Dialect dialect, ParsedQuery res, PropertyInfo compared = null,
+			bool condition = false) {
 		if (t.type == TokenType.Expression) {
 			// Folding leaves a single expression; anything else isn't one condition. The rest used to be dropped (#181).
 			enforceHelper!QuerySyntaxException(t.children.length > 0, "Empty expression in WHERE condition" ~ errorContext(t));
@@ -1065,12 +1067,14 @@ class QueryParser {
 				Token rest = t.children[0].isExpression() ? t.children[1] : t.children[0];
 				enforceHelper!QuerySyntaxException(false, "Syntax error in WHERE condition - operator expected or unexpected token" ~ errorContext(rest));
 			}
-			addWhereCondition(t.children[0], basePrecedency, dialect, res, compared);
+			addWhereCondition(t.children[0], basePrecedency, dialect, res, compared, condition);
 		} else if (t.type == TokenType.Field) {
 			string tableName = t.from.sqlAlias;
 			string fieldName = t.columnPrefix ~ t.field.columnName;
 			res.appendSpace();
-			res.appendSQL(tableName ~ "." ~ dialect.quoteIfNeeded(fieldName));
+			immutable column = tableName ~ "." ~ dialect.quoteIfNeeded(fieldName);
+			immutable isBoolean = t.field.columnType !is null && t.field.columnType.getSqlType() == SqlType.BOOLEAN;
+			res.appendSQL(condition && isBoolean ? dialect.getBooleanConditionSQL(column) : column);
 		} else if (t.type == TokenType.Number) {
 			res.appendSpace();
 			res.appendSQL(t.text);
@@ -1094,6 +1098,7 @@ class QueryParser {
 			int currentPrecedency = operatorPrecedency(t.operator);
 			bool needBraces = currentPrecedency < basePrecedency;
 			PropertyInfo operand = comparedEnum(t);
+			immutable logical = t.operator == OperatorType.AND || t.operator == OperatorType.OR || t.operator == OperatorType.NOT;
 			if (needBraces)
 				res.appendSQL("(");
 			switch(t.operator) {
@@ -1115,11 +1120,11 @@ class QueryParser {
 					// binary op
 					if (!needBraces)
 						res.appendSpace();
-					addWhereCondition(t.children[0], currentPrecedency, dialect, res, operand);
+					addWhereCondition(t.children[0], currentPrecedency, dialect, res, operand, logical);
 					res.appendSpace();
 					res.appendSQL(t.text);
 					res.appendSpace();
-					addWhereCondition(t.children[1], currentPrecedency, dialect, res, operand);
+					addWhereCondition(t.children[1], currentPrecedency, dialect, res, operand, logical);
 					break;
 				case OperatorType.UNARY_PLUS:
 				case OperatorType.UNARY_MINUS:
@@ -1129,7 +1134,7 @@ class QueryParser {
 						res.appendSpace();
 					res.appendSQL(t.text);
 					res.appendSpace();
-					addWhereCondition(t.children[0], currentPrecedency, dialect, res, operand);
+					addWhereCondition(t.children[0], currentPrecedency, dialect, res, operand, logical);
 					break;
 				case OperatorType.IS_NULL:
 				case OperatorType.IS_NOT_NULL:
@@ -1173,7 +1178,7 @@ class QueryParser {
 			return;
 		res.appendSpace();
 		res.appendSQL("WHERE ");
-		addWhereCondition(whereClause, 0, dialect, res);
+		addWhereCondition(whereClause, 0, dialect, res, null, true);
 	}
 	
 	void addOrderBySQL(Dialect dialect, ParsedQuery res) {

@@ -24,6 +24,7 @@ import tableexiststest : TableExistsTest;
 import uniquekeytest : UniqueKeyTest;
 import enumtest : EnumTest;
 import pagingtest : PagingTest;
+version (USE_MSSQL) import sqlservertest : SQLServerTest;
 
 void enableTraceLogging() {
     static if (__traits(compiles, (){ import std.logger; })) {
@@ -119,6 +120,13 @@ int main(string[] args) {
   PagingTest test14 = new PagingTest();
   test14.setConnectionParams(par);
   runTests(test14);
+
+  // Types, IDENTITY keys, literals and paging on SQL Server
+  version (USE_MSSQL) {
+    SQLServerTest test15 = new SQLServerTest();
+    test15.setConnectionParams(par);
+    runTests(test15);
+  }
 
   // TODO: Some tests that run after this have errors, find out why.
   TransactionTest test5 = new TransactionTest();
