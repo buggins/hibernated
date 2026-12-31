@@ -19,7 +19,7 @@ import std.string;
 
 import hibernated.metadata;
 import hibernated.type : HibernatedException;
-import ddbc.core : Connection;
+import ddbc.core : Connection, SqlType;
 import std.variant : Variant;
 
 /// Represents a dialect of SQL implemented by a particular RDBMS. -- generated from JavaDocs on org.hibernate.dialect.Dialect
@@ -92,12 +92,12 @@ abstract class Dialect {
         return "ALTER TABLE " ~ quoteIfNeeded(tableName) ~ " ADD CONSTRAINT " ~ quoteIfNeeded(indexName) ~ " FOREIGN KEY " ~ createFieldListSQL(columnNames) ~ " REFERENCES " ~ quoteIfNeeded(referencedTableName) ~ createFieldListSQL(referencedFieldNames);
     }
     /// Statements that drop tables whose foreign keys refer to each other, so that no order of single drops works.
-    /// By default one DROP TABLE for each: for databases without such foreign keys, or with
+    /// By default `getDropTableSQL` for each: for databases without such foreign keys, or with
     /// `getDropForeignKeysQuery`.
     string[] getDropCircularTablesSQL(string[] tableNames) {
         string[] res;
         foreach (name; tableNames)
-            res ~= "DROP TABLE IF EXISTS " ~ quoteIfNeeded(name);
+            res ~= getDropTableSQL(name);
         return res;
     }
 
@@ -168,6 +168,47 @@ abstract class Dialect {
     ///   keyProperties = for each of them, the property its type comes from
     string getPrimaryKeySQL(string[] columnNames, const PropertyInfo[] keyProperties) {
         return "PRIMARY KEY " ~ createFieldListSQL(columnNames);
+    }
+
+    /// The alias of a table as it is written in a query: hibernated's aliases are `_t1`, `_t1_t2` and so on. By default the
+    /// alias itself; for databases that don't accept such a name without quotes, the quoted one.
+    string quoteAlias(string tableAlias) const {
+        return tableAlias;
+    }
+
+    /// A table with an alias in FROM or JOIN: `users AS _t1` by default.
+    /// Params:
+    ///   quotedTableName = the table, quoted if needed
+    ///   quotedAlias = the alias, as `quoteAlias` gives it
+    string getAliasedTableSQL(string quotedTableName, string quotedAlias) const {
+        return quotedTableName ~ " AS " ~ quotedAlias;
+    }
+
+    /// The literal for a string in HQL that is compared with a date or time property (`WHERE born > '2000-01-31'`). By
+    /// default the string literal; for databases that don't read it as a date, an expression with one. Relations use it
+    /// too, for keys of these types.
+    ///
+    /// Not used for the pattern of LIKE.
+    /// Params:
+    ///   text = the string: hibernated writes `YYYY-MM-DD`, `YYYY-MM-DD HH:MM:SS` or `HH:MM:SS`, but HQL can have any
+    ///   type = the type of the property: `SqlType.DATE`, `SqlType.DATETIME` or `SqlType.TIME`
+    string getDateTimeLiteralSQL(string text, SqlType type) {
+        return quoteSqlString(text);
+    }
+
+    /// Drops a table; not an error if it doesn't exist.
+    string getDropTableSQL(string tableName) {
+        return "DROP TABLE IF EXISTS " ~ quoteIfNeeded(tableName);
+    }
+
+    /// Inserts `rows` rows (at least 1) with one statement; used for the tables of `@ManyToMany` relations. The parameters
+    /// are the values of the first row, in the order of `columnNames`, then those of the next one.
+    string getInsertRowsSQL(string tableName, const string[] columnNames, size_t rows) const {
+        import std.algorithm : map;
+        import std.array : join, replicate;
+        immutable row = "(" ~ replicate(["?"], columnNames.length).join(", ") ~ ")";
+        return "INSERT INTO " ~ quoteIfNeeded(tableName) ~ "(" ~ columnNames.map!(c => quoteIfNeeded(c)).join(", ")
+            ~ ") VALUES " ~ replicate([row], rows).join(", ");
     }
 
     /// The condition that a boolean column is true, where HQL has just the property (`WHERE active`, `NOT u.active`). By

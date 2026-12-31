@@ -911,7 +911,7 @@ class QueryParser {
                 FromClauseItem from = fromClause[i];
                 if (!from.fetch)
                     continue;
-                string tableName = from.sqlAlias;
+                string tableName = dialect.quoteAlias(from.sqlAlias);
     			assert(from !is null);
     			assert(from.entity !is null);
                 colCount += addSelectSQL(dialect, res, tableName, colCount == 0, from.entity);
@@ -921,7 +921,7 @@ class QueryParser {
 			res.setEntity(null);
 			foreach(a; selectClause) {
 				string fieldName = a.prop.columnName;
-				string tableName = a.from.sqlAlias;
+				string tableName = dialect.quoteAlias(a.from.sqlAlias);
 				if (!first) {
 					res.appendSQL(", ");
 				} else
@@ -938,7 +938,7 @@ class QueryParser {
         res.setFromClause(fromClause);
 		res.appendSpace();
 		res.appendSQL("FROM ");
-		res.appendSQL(dialect.quoteIfNeeded(fromClause.first.entity.tableName) ~ " AS " ~ fromClause.first.sqlAlias);
+		res.appendSQL(dialect.getAliasedTableSQL(dialect.quoteIfNeeded(fromClause.first.entity.tableName), dialect.quoteAlias(fromClause.first.sqlAlias)));
         for (int i = 1; i < fromClause.length; i++) {
             FromClauseItem join = fromClause[i];
             FromClauseItem base = join.base;
@@ -947,12 +947,12 @@ class QueryParser {
 
             assert(join.baseProperty !is null);
             if (join.baseProperty.manyToMany) {
-                string joinTableAlias = base.sqlAlias ~ join.sqlAlias;
+                string joinTableAlias = dialect.quoteAlias(base.sqlAlias ~ join.sqlAlias);
                 res.appendSQL(join.joinType == JoinType.LeftJoin ? "LEFT JOIN " : "INNER JOIN ");
 
-                res.appendSQL(dialect.quoteIfNeeded(join.baseProperty.joinTable.tableName) ~ " AS " ~ joinTableAlias);
+                res.appendSQL(dialect.getAliasedTableSQL(dialect.quoteIfNeeded(join.baseProperty.joinTable.tableName), joinTableAlias));
                 res.appendSQL(" ON ");
-                res.appendSQL(base.sqlAlias);
+                res.appendSQL(dialect.quoteAlias(base.sqlAlias));
                 res.appendSQL(".");
                 res.appendSQL(dialect.quoteIfNeeded(base.entity.getKeyProperty().columnName));
                 res.appendSQL("=");
@@ -963,57 +963,57 @@ class QueryParser {
                 res.appendSpace();
 
                 res.appendSQL(join.joinType == JoinType.LeftJoin ? "LEFT JOIN " : "INNER JOIN ");
-                res.appendSQL(dialect.quoteIfNeeded(join.entity.tableName) ~ " AS " ~ join.sqlAlias);
+                res.appendSQL(dialect.getAliasedTableSQL(dialect.quoteIfNeeded(join.entity.tableName), dialect.quoteAlias(join.sqlAlias)));
                 res.appendSQL(" ON ");
                 res.appendSQL(joinTableAlias);
                 res.appendSQL(".");
                 res.appendSQL(dialect.quoteIfNeeded(join.baseProperty.joinTable.column2));
                 res.appendSQL("=");
-                res.appendSQL(join.sqlAlias);
+                res.appendSQL(dialect.quoteAlias(join.sqlAlias));
                 res.appendSQL(".");
                 res.appendSQL(dialect.quoteIfNeeded(join.entity.getKeyProperty().columnName));
             } else {
                 res.appendSQL(join.joinType == JoinType.LeftJoin ? "LEFT JOIN " : "INNER JOIN ");
-                res.appendSQL(dialect.quoteIfNeeded(join.entity.tableName) ~ " AS " ~ join.sqlAlias);
+                res.appendSQL(dialect.getAliasedTableSQL(dialect.quoteIfNeeded(join.entity.tableName), dialect.quoteAlias(join.sqlAlias)));
                 res.appendSQL(" ON ");
                 //trace("adding ON");
                 if (join.baseProperty.oneToOne) {
                     assert(join.baseProperty.columnName !is null || join.baseProperty.referencedProperty !is null);
                     if (join.baseProperty.columnName !is null) {
                         //trace("fk is in base");
-                        res.appendSQL(base.sqlAlias);
+                        res.appendSQL(dialect.quoteAlias(base.sqlAlias));
                         res.appendSQL(".");
                         res.appendSQL(dialect.quoteIfNeeded(join.baseProperty.columnName));
                         res.appendSQL("=");
-                        res.appendSQL(join.sqlAlias);
+                        res.appendSQL(dialect.quoteAlias(join.sqlAlias));
                         res.appendSQL(".");
                         res.appendSQL(dialect.quoteIfNeeded(join.entity.getKeyProperty().columnName));
                     } else {
                         //trace("fk is in join");
-                        res.appendSQL(base.sqlAlias);
+                        res.appendSQL(dialect.quoteAlias(base.sqlAlias));
                         res.appendSQL(".");
                         res.appendSQL(dialect.quoteIfNeeded(base.entity.getKeyProperty().columnName));
                         res.appendSQL("=");
-                        res.appendSQL(join.sqlAlias);
+                        res.appendSQL(dialect.quoteAlias(join.sqlAlias));
                         res.appendSQL(".");
                         res.appendSQL(dialect.quoteIfNeeded(join.baseProperty.referencedProperty.columnName));
                     }
                 } else if (join.baseProperty.manyToOne) {
                     assert(join.baseProperty.columnName !is null, "ManyToOne should have JoinColumn as well");
                     //trace("fk is in base");
-                    res.appendSQL(base.sqlAlias);
+                    res.appendSQL(dialect.quoteAlias(base.sqlAlias));
                     res.appendSQL(".");
                     res.appendSQL(dialect.quoteIfNeeded(join.baseProperty.columnName));
                     res.appendSQL("=");
-                    res.appendSQL(join.sqlAlias);
+                    res.appendSQL(dialect.quoteAlias(join.sqlAlias));
                     res.appendSQL(".");
                     res.appendSQL(dialect.quoteIfNeeded(join.entity.getKeyProperty().columnName));
                 } else if (join.baseProperty.oneToMany) {
-                    res.appendSQL(base.sqlAlias);
+                    res.appendSQL(dialect.quoteAlias(base.sqlAlias));
                     res.appendSQL(".");
                     res.appendSQL(dialect.quoteIfNeeded(base.entity.getKeyProperty().columnName));
                     res.appendSQL("=");
-                    res.appendSQL(join.sqlAlias);
+                    res.appendSQL(dialect.quoteAlias(join.sqlAlias));
                     res.appendSQL(".");
                     res.appendSQL(dialect.quoteIfNeeded(join.baseProperty.referencedProperty.columnName));
                 } else {
@@ -1024,8 +1024,21 @@ class QueryParser {
         }
 	}
 
-    // The enum property among the operands of a comparison, null if there is none.
-    private static PropertyInfo comparedEnum(Token t) {
+    // Whether a column has a date or a time; `type` is set to which of them then. The column of a relation has the
+    // key of the other entity.
+    private static bool isDateTimeColumn(const PropertyInfo p, out SqlType type) {
+        if (p is null)
+            return false;
+        const PropertyInfo column = (p.manyToOne || p.oneToOne) && p.columnName !is null && p.referencedEntity !is null
+            ? p.referencedEntity.getKeyProperty() : p;
+        if (column is null || column.columnType is null)
+            return false;
+        type = column.columnType.getSqlType();
+        return type == SqlType.DATE || type == SqlType.DATETIME || type == SqlType.TIME;
+    }
+
+    // The enum, date or time property among the operands of a comparison, null if there is none.
+    private static PropertyInfo comparedProperty(Token t) {
         switch (t.operator) {
             case OperatorType.LIKE:
             case OperatorType.EQ:
@@ -1044,7 +1057,9 @@ class QueryParser {
             foreach (operand; operands) {
                 while (operand.type == TokenType.Expression && operand.children.length == 1)
                     operand = operand.children[0]; // in brackets
-                if (operand.type == TokenType.Field && isEnumColumn(operand.field))
+                SqlType type;
+                if (operand.type == TokenType.Field && (isEnumColumn(operand.field)
+                        || (t.operator != OperatorType.LIKE && isDateTimeColumn(operand.field, type)))) // LIKE has a pattern
                     return operand.field;
                 if (operand.type == TokenType.CommaDelimitedList) // of IN
                     if (auto listed = find(operand.children))
@@ -1056,7 +1071,7 @@ class QueryParser {
     }
 
     // Converts a token into SQL and appends it to a WHERE section of a query.
-	// `compared` is the enum property that the token's value is compared with, if any (#24); `condition` tells that the
+	// `compared` is the enum, date or time property that the token's value is compared with, if any (#24); `condition` tells that the
 	// token stands as a condition itself, not as a value in one.
 	void addWhereCondition(Token t, int basePrecedency, Dialect dialect, ParsedQuery res, PropertyInfo compared = null,
 			bool condition = false) {
@@ -1069,7 +1084,7 @@ class QueryParser {
 			}
 			addWhereCondition(t.children[0], basePrecedency, dialect, res, compared, condition);
 		} else if (t.type == TokenType.Field) {
-			string tableName = t.from.sqlAlias;
+			string tableName = dialect.quoteAlias(t.from.sqlAlias);
 			string fieldName = t.columnPrefix ~ t.field.columnName;
 			res.appendSpace();
 			immutable column = tableName ~ "." ~ dialect.quoteIfNeeded(fieldName);
@@ -1080,11 +1095,13 @@ class QueryParser {
 			res.appendSQL(t.text);
 		} else if (t.type == TokenType.String) {
 			res.appendSpace();
-			res.appendSQL(dialect.quoteSqlString(t.text));
+			SqlType type;
+			res.appendSQL(isDateTimeColumn(compared, type) ? dialect.getDateTimeLiteralSQL(t.text, type)
+				: dialect.quoteSqlString(t.text));
 		} else if (t.type == TokenType.Parameter) {
 			res.appendSpace();
 			res.appendSQL("?");
-			res.addParam(t.text, compared);
+			res.addParam(t.text, compared !is null && isEnumColumn(compared) ? compared : null);
         } else if (t.type == TokenType.CommaDelimitedList) {
             bool first = true;
             for (int i=0; i<t.children.length; i++) {
@@ -1097,7 +1114,7 @@ class QueryParser {
         } else if (t.type == TokenType.OpExpr) {
 			int currentPrecedency = operatorPrecedency(t.operator);
 			bool needBraces = currentPrecedency < basePrecedency;
-			PropertyInfo operand = comparedEnum(t);
+			PropertyInfo operand = comparedProperty(t);
 			immutable logical = t.operator == OperatorType.AND || t.operator == OperatorType.OR || t.operator == OperatorType.NOT;
 			if (needBraces)
 				res.appendSQL("(");
@@ -1191,7 +1208,7 @@ class QueryParser {
 		// individual fields specified
 		foreach(a; orderByClause) {
 			string fieldName = a.prop.columnName;
-			string tableName = a.from.sqlAlias;
+			string tableName = dialect.quoteAlias(a.from.sqlAlias);
 			if (!first) {
 				res.appendSQL(", ");
 			} else 

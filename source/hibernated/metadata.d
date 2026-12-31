@@ -494,20 +494,22 @@ class JoinTableInfo {
     string getLinksSelectSQL(const Dialect dialect, size_t thisKeys) const {
         import std.array : join, replicate;
         assert(thisKeys > 0);
-        string thisKey = "_t1." ~ dialect.quoteIfNeeded(thisEntity.keyProperty.columnName);
-        string otherKey = "_t2." ~ dialect.quoteIfNeeded(otherEntity.keyProperty.columnName);
-        return "SELECT " ~ thisKey ~ ", " ~ otherKey ~ " FROM " ~ dialect.quoteIfNeeded(thisEntity.tableName) ~ " AS _t1"
-            ~ " INNER JOIN " ~ dialect.quoteIfNeeded(_tableName) ~ " AS _t1_t2 ON " ~ thisKey ~ "=_t1_t2." ~ dialect.quoteIfNeeded(_column1)
-            ~ " INNER JOIN " ~ dialect.quoteIfNeeded(otherEntity.tableName) ~ " AS _t2 ON _t1_t2." ~ dialect.quoteIfNeeded(_column2) ~ "=" ~ otherKey
+        const t1 = dialect.quoteAlias("_t1"), t2 = dialect.quoteAlias("_t2"), link = dialect.quoteAlias("_t1_t2");
+        string thisKey = t1 ~ "." ~ dialect.quoteIfNeeded(thisEntity.keyProperty.columnName);
+        string otherKey = t2 ~ "." ~ dialect.quoteIfNeeded(otherEntity.keyProperty.columnName);
+        return "SELECT " ~ thisKey ~ ", " ~ otherKey ~ " FROM " ~ dialect.getAliasedTableSQL(dialect.quoteIfNeeded(thisEntity.tableName), t1)
+            ~ " INNER JOIN " ~ dialect.getAliasedTableSQL(dialect.quoteIfNeeded(_tableName), link)
+            ~ " ON " ~ thisKey ~ "=" ~ link ~ "." ~ dialect.quoteIfNeeded(_column1)
+            ~ " INNER JOIN " ~ dialect.getAliasedTableSQL(dialect.quoteIfNeeded(otherEntity.tableName), t2)
+            ~ " ON " ~ link ~ "." ~ dialect.quoteIfNeeded(_column2) ~ "=" ~ otherKey
             ~ " WHERE " ~ thisKey ~ " IN (" ~ replicate(["?"], thisKeys).join(", ") ~ ")";
     }
 
     /// `INSERT INTO table (column1, column2) VALUES (?, ?), ...` with `rows` rows (at least 1). The parameters are
     /// this side's key and the other side's key, for each row.
     string getInsertSQL(const Dialect dialect, size_t rows) const {
-        import std.array : join, replicate;
         assert(rows > 0);
-        return getInsertSQL(dialect) ~ replicate(["(?, ?)"], rows).join(", ");
+        return dialect.getInsertRowsSQL(_tableName, [_column1, _column2], rows);
     }
 
     /// `DELETE FROM table WHERE column1 = ? AND column2 IN (?, ...)` with `otherKeys` keys of the other side (at
@@ -4740,7 +4742,7 @@ class TableInfo {
             ~ schema.dialect.getCreateTableSuffix(embeddedKeyColumns);
     }
     string getDropTableSQL() {
-        return "DROP TABLE IF EXISTS " ~ schema.dialect.quoteIfNeeded(tableName);
+        return schema.dialect.getDropTableSQL(tableName);
     }
     /// Statements that drop the foreign keys with the indexes of their columns, but not the indexes of other columns.
     string[] getDropIndexSQL() {
