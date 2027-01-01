@@ -172,6 +172,7 @@ class RowTypesTest : HibernateTest {
 
         version (USE_SQLITE) {
             // its columns take any number: one that doesn't fit is an error, not another number
+            import ddbc.core : SQLException;
             import std.conv : ConvOverflowException;
             import std.exception : assertThrown;
             sess.doWork((Connection conn) {
@@ -182,6 +183,7 @@ class RowTypesTest : HibernateTest {
             foreach (property; ["int32", "maybeNumber", "mood"])
                 assertThrown!ConvOverflowException(
                     sess.createQuery("SELECT s." ~ property ~ " FROM Sample AS s WHERE s.id = 2").uniqueRow());
+            assertThrown!SQLException(sess.refresh(empty)); // in an object, ddbc refuses it
         }
     }
 
